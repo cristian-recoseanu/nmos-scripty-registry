@@ -5,7 +5,7 @@
  * It scans the current and previous hour buckets to catch recent changes.
  */
 import cassandra from "cassandra-driver";
-import type { RegistryPort } from "../store/registryPort.js";
+import type { ChangeEventRow, RegistryPort } from "../store/registryPort.js";
 import { shiftHourBucket, utcHourBucket } from "../store/timeBuckets.js";
 import type { SubscriptionEventSink } from "./subscriptionEventSink.js";
 import logger from "../logger.js";
@@ -17,9 +17,26 @@ import logger from "../logger.js";
  * database. A write that is slow (or comes from an instance with a lagging clock) can therefore
  * become visible after the poller has already moved its cursor past that id, and a strict
  * `event_id > cursor` read would never see it. Re-reading a short window behind the cursor, and
- * de-duplicating by id, picks such late events up. Events delayed by more than this are missed.
+ * de-duplicating by id, picks such late events up.
  */
 const DEFAULT_LOOKBACK_MS = 2000;
+
+/**
+ * Events delayed by more than the look-back are caught by an occasional wider re-read: every
+ * `DEFAULT_SLOW_PASS_EVERY_MS` the poll looks back `DEFAULT_SLOW_LOOKBACK_MS` instead. Such an
+ * event arrives up to one slow-pass interval late, and possibly after newer events for the same
+ * resource; events delayed beyond the wide window are still missed.
+ */
+const DEFAULT_SLOW_PASS_EVERY_MS = 30_000;
+const DEFAULT_SLOW_LOOKBACK_MS = 120_000;
+
+export type ChangePollerOptions = {
+  lookbackMs?: number;
+  slowPassEveryMs?: number;
+  slowLookbackMs?: number;
+  /** Clock for scheduling the slow pass; tests replace it. */
+  now?: () => number;
+};
 
 /** Lowest-sorting timeuuid for a point in time, used as a read lower bound. */
 function timeUuidAt(ms: number): cassandra.types.TimeUuid {
@@ -50,6 +67,20 @@ export class ChangePoller {
   /** Per bucket: ids already dispatched from within the look-back window (id -> event time ms). */
   private readonly dispatched = new Map<string, Map<string, number>>();
   private readonly lookbackMs: number;
+  private readonly slowPassEveryMs: number;
+  private readonly slowLookbackMs: number;
+  private readonly now: () => number;
+  private lastSlowPassAt: number;
+  /**
+   * Creates seen recently, by "type/id": when, and the resource as then created. Two registry
+   * instances that create the same resource at the same instant each log a "create". Subscribers
+   * should hear one ADDED, so a second create with no delete in between is delivered as an update
+   * of the first (see `classify`). Entries only need to outlive the race, so they are short-lived.
+   */
+  private readonly recentCreates = new Map<
+    string,
+    { at: number; post: string }
+  >();
   /** Per bucket: ids at or before this are never re-read (set by fastForwardToNow). */
   private readonly floorPerBucket = new Map<string, cassandra.types.TimeUuid>();
 
@@ -61,8 +92,17 @@ export class ChangePoller {
     sink: SubscriptionEventSink,
     intervalMs: number,
     lookbackMs: number = DEFAULT_LOOKBACK_MS,
+    options: Omit<ChangePollerOptions, "lookbackMs"> = {},
   ) {
     this.lookbackMs = lookbackMs;
+    this.slowPassEveryMs =
+      options.slowPassEveryMs ?? DEFAULT_SLOW_PASS_EVERY_MS;
+    this.slowLookbackMs = Math.max(
+      options.slowLookbackMs ?? DEFAULT_SLOW_LOOKBACK_MS,
+      lookbackMs,
+    );
+    this.now = options.now ?? Date.now;
+    this.lastSlowPassAt = this.now();
     this.store = store;
     this.sink = sink;
     this.intervalMs = intervalMs;
@@ -129,8 +169,9 @@ export class ChangePoller {
     }
     const cursor = this.lastIdPerBucket.get(bucket);
     const floor = this.floorPerBucket.get(bucket);
+    const lookback = this.slowPassDue ? this.slowLookbackMs : this.lookbackMs;
     let after = cursor
-      ? timeUuidAt(cursor.getDate().getTime() - this.lookbackMs)
+      ? timeUuidAt(cursor.getDate().getTime() - lookback)
       : undefined;
     if (
       floor &&
@@ -152,7 +193,7 @@ export class ChangePoller {
         }
         if (seen.has(key)) continue;
         seen.set(key, row.event_id.getDate().getTime());
-        this.sink.dispatchEvent(row);
+        this.sink.dispatchEvent(this.classify(row));
       }
       after = rows[rows.length - 1].event_id;
       if (rows.length < pageSize) break;
@@ -160,8 +201,41 @@ export class ChangePoller {
     // Forget ids that can no longer be re-read.
     const horizon =
       (this.lastIdPerBucket.get(bucket)?.getDate().getTime() ?? 0) -
-      this.lookbackMs * 2;
+      (this.slowLookbackMs + this.lookbackMs);
     for (const [key, t] of seen) if (t < horizon) seen.delete(key);
+  }
+
+  /** True when this poll should use the wide look-back. Set per poll, so every bucket agrees. */
+  private slowPassDue = false;
+
+  /**
+   * Returns the event to dispatch. A "create" for a resource whose create was already dispatched,
+   * with no delete since, is the losing side of a cross-instance create race: it is passed on as an
+   * update (pre = the first create's resource), so subscribers see ADDED once and then MODIFIED.
+   */
+  private classify(row: ChangeEventRow): ChangeEventRow {
+    const key = `${row.resource_type}/${row.resource_id.toString()}`;
+    const t = row.event_id.getDate().getTime();
+    for (const [k, v] of this.recentCreates) {
+      if (v.at < t - this.slowLookbackMs - this.lookbackMs)
+        this.recentCreates.delete(k);
+    }
+    if (row.action === "delete") {
+      this.recentCreates.delete(key);
+      return row;
+    }
+    if (row.action === "create" && row.post_json !== null) {
+      const first = this.recentCreates.get(key);
+      this.recentCreates.set(key, { at: t, post: row.post_json });
+      if (first) {
+        return { ...row, action: "update", pre_json: first.post };
+      }
+      return row;
+    }
+    if (row.post_json !== null && this.recentCreates.has(key)) {
+      this.recentCreates.set(key, { at: t, post: row.post_json });
+    }
+    return row;
   }
 
   /**
@@ -172,6 +246,9 @@ export class ChangePoller {
     // events twice. A tick that finds a poll still running is skipped.
     if (this.polling) return Promise.resolve();
     this.polling = true;
+    const nowMs = this.now();
+    this.slowPassDue = nowMs - this.lastSlowPassAt >= this.slowPassEveryMs;
+    if (this.slowPassDue) this.lastSlowPassAt = nowMs;
     const run = (async () => {
       try {
         const buckets = this.bucketsToScan();

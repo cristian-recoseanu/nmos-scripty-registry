@@ -14,7 +14,7 @@ export default defineConfig({
       // without a database: the two ScyllaDB files only run in the integration tests, which take the
       // totals to roughly 92% lines / 80% branches. Raise these as coverage improves; never lower them
       // to make a failing build pass.
-      thresholds: { statements: 84, branches: 77, functions: 84, lines: 87 },
+      thresholds: { statements: 86, branches: 79, functions: 85, lines: 89 },
     },
   },
 });

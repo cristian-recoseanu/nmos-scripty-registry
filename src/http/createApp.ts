@@ -30,7 +30,15 @@ export type CreateAppOptions = {
   store: RegistryPort;
   subs: SubscriptionManager;
   logger?: boolean | FastifyBaseLogger;
+  /**
+   * Checks that the registry can do useful work (e.g. that the database answers). Rejecting, or
+   * taking longer than `READINESS_TIMEOUT_MS`, makes `GET /readyz` answer 503. Without it the
+   * registry is always ready.
+   */
+  readiness?: () => Promise<void>;
 };
+
+const READINESS_TIMEOUT_MS = 2000;
 
 /**
  * Creates and configures the Fastify application.
@@ -179,7 +187,8 @@ export async function createApp(opts: CreateAppOptions) {
   if ((config.rateLimitPerMinute ?? 0) > 0) {
     const limiter = new RateLimiter(config.rateLimitPerMinute!);
     app.addHook("onRequest", async (req, reply) => {
-      if (req.url === "/healthz") return; // health checks must never be throttled
+      // health and readiness checks must never be throttled
+      if (req.url === "/healthz" || req.url === "/readyz") return;
       const decision = limiter.check(req.ip);
       if (decision.allowed) return;
       void reply.header("Retry-After", String(decision.retryAfterSeconds));
@@ -195,6 +204,34 @@ export async function createApp(opts: CreateAppOptions) {
   // Liveness for container and load-balancer health checks. Cheap by design: it says the HTTP
   // server is answering, not that ScyllaDB is reachable.
   app.get("/healthz", async (_req, reply) => reply.send({ status: "ok" }));
+
+  // Readiness for orchestrators and load balancers: 200 only while the registry can serve requests.
+  // Keep container *restarts* on /healthz: restarting a registry does not bring a database back.
+  app.get("/readyz", async (_req, reply) => {
+    if (!opts.readiness) return reply.send({ status: "ready" });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        opts.readiness(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("readiness check timed out")),
+            READINESS_TIMEOUT_MS,
+          );
+        }),
+      ]);
+      return reply.send({ status: "ready" });
+    } catch (err) {
+      // Not via sendError: a probe polling a down database must not flood the log.
+      return reply.code(503).send({
+        code: 503,
+        error: "Not ready",
+        debug: err instanceof Error ? err.message : "readiness check failed",
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
 
   app.setNotFoundHandler(async (_req, reply) => {
     return sendError(reply, 404, "Not found", null);

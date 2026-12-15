@@ -7,6 +7,7 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
 import cassandra from "cassandra-driver";
 import { sendError } from "../errors.js";
+import { parentOf } from "../store/relations.js";
 import type { RegistryPort, ResourcePlural } from "../store/registryPort.js";
 import type { ResourceValidator } from "../schemas/resourceValidator.js";
 import { taiFromDate } from "../tai.js";
@@ -177,6 +178,7 @@ export const registrationRoutes: FastifyPluginAsync<{
         }
       }
 
+      const json = JSON.stringify(body.data);
       const existing = await store.getResource(plural, id);
       if (existing && existing.api_version !== version) {
         void reply.header(
@@ -189,6 +191,25 @@ export const registrationRoutes: FastifyPluginAsync<{
           "Resource registered under a different API version",
           null,
         );
+      }
+
+      // A resource cannot move to another parent: its old parent's cascade delete and the
+      // parent/child index both rely on the parent staying put. Re-register under a new id instead.
+      if (existing) {
+        const before = parentOf(plural, existing.json);
+        const after = parentOf(plural, json);
+        if (
+          before &&
+          after &&
+          before.id.toLowerCase() !== after.id.toLowerCase()
+        ) {
+          return sendError(
+            reply,
+            400,
+            `Resource data.${plural === "devices" ? "node_id" : "device_id"} cannot change once registered`,
+            `registered under ${before.id}, now ${after.id}`,
+          );
+        }
       }
 
       const ensureParentExists = async (
@@ -246,7 +267,6 @@ export const registrationRoutes: FastifyPluginAsync<{
         if (flowId === null && body.data.flow_id !== null) return;
       }
 
-      const json = JSON.stringify(body.data);
       const { created, updated_tai } = await store.upsertResource(
         plural,
         id,

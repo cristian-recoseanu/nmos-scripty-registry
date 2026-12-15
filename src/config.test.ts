@@ -144,6 +144,14 @@ describe("validateConfig", () => {
     expect(() => validateConfig(good())).not.toThrow();
   });
 
+  it("defaults the orphan sweep to 5 minutes, allows turning it off, and rejects a tiny interval", () => {
+    expect(good().orphanSweepSeconds).toBe(300);
+    vi.stubEnv("ORPHAN_SWEEP_SECONDS", "0");
+    expect(loadConfig().orphanSweepSeconds).toBe(0);
+    vi.stubEnv("ORPHAN_SWEEP_SECONDS", "3");
+    expect(() => loadConfig()).toThrow(/ORPHAN_SWEEP_SECONDS/);
+  });
+
   it("reports every problem at once, naming each setting", () => {
     const c = good();
     const bad = {

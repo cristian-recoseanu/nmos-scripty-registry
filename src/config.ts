@@ -94,6 +94,11 @@ export type RegistryConfig = {
   /** Seconds to wait for a graceful shutdown before exiting anyway. Default 10. */
   shutdownTimeoutSeconds?: number;
   /**
+   * Seconds between sweeps that delete resources whose parent Node/Device no longer exists
+   * (left behind by an interrupted cascade delete). Default 300; 0 turns the sweep off.
+   */
+  orphanSweepSeconds?: number;
+  /**
    * Validate registered resources against the AMWA IS-04 JSON schemas for the API version they are
    * registered under (400 on failure). Default true; set false to accept non-conformant Nodes.
    * API versions without vendored schemas are never validated.
@@ -247,6 +252,8 @@ export function validateConfig(c: RegistryConfig): void {
   // The IS-04 conformance suite expects collection near the 12 s default; below 1 s is meaningless.
   int("HEARTBEAT_GC_INTERVAL_SECONDS", c.heartbeatGcIntervalSeconds, 1);
   int("MAX_SUBSCRIPTIONS", c.maxSubscriptions ?? 0, 0);
+  const sweep = c.orphanSweepSeconds ?? 0;
+  if (sweep !== 0) int("ORPHAN_SWEEP_SECONDS", sweep, 10);
   int("SUBSCRIPTION_IDLE_TTL_SECONDS", c.subscriptionIdleTtlSeconds ?? 60, 1);
 
   if (c.supportedApiVersions.length === 0) {
@@ -362,6 +369,7 @@ export function loadConfig(): RegistryConfig {
   const wsMaxConnections = envNonNegInt("WS_MAX_CONNECTIONS", 5000);
   const rateLimitPerMinute = envNonNegInt("RATE_LIMIT_PER_MINUTE", 0);
   const shutdownTimeoutSeconds = envNonNegInt("SHUTDOWN_TIMEOUT_SECONDS", 10);
+  const orphanSweepSeconds = envNonNegInt("ORPHAN_SWEEP_SECONDS", 300);
   const readModelReconcileSeconds = Number(
     envOptional("READ_MODEL_RECONCILE_SECONDS", "60"),
   );
@@ -422,6 +430,7 @@ export function loadConfig(): RegistryConfig {
     wsMaxConnections,
     rateLimitPerMinute,
     shutdownTimeoutSeconds,
+    orphanSweepSeconds,
     validateRegistrations,
     registrationBlockCrossOriginWrites,
     registrationAllowedOrigins,
@@ -456,6 +465,7 @@ export function loadConfig(): RegistryConfig {
     wsMaxConnections,
     rateLimitPerMinute,
     shutdownTimeoutSeconds,
+    orphanSweepSeconds,
     validateRegistrations,
     registrationBlockCrossOriginWrites,
     registrationAllowedOrigins,
