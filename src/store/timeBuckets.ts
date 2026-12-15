@@ -50,3 +50,18 @@ export function shiftHourBucket(
   dt.setUTCHours(dt.getUTCHours() + deltaHours);
   return utcHourBucket(dt);
 }
+
+/**
+ * Creates a new TimeUuid together with the hour bucket derived from that same uuid.
+ *
+ * The bucket must come from the uuid's own timestamp: taking the uuid and the bucket from two
+ * separate clock reads can straddle an hour boundary, leaving an event whose id lies outside its
+ * bucket. Pollers scan buckets by uuid range, so such an event could be skipped.
+ */
+export function newChangeKey(): {
+  hourBucket: string;
+  eventId: cassandra.types.TimeUuid;
+} {
+  const eventId = cassandra.types.TimeUuid.now();
+  return { hourBucket: utcHourBucket(eventId.getDate()), eventId };
+}

@@ -351,4 +351,67 @@ describe("SubscriptionManager", () => {
     await mgr2.syncPersistedFromStore();
     expect(await mgr2.get(sub.id)).toBe(null);
   });
+
+  const def = {
+    max_update_rate_ms: 0,
+    persist: true,
+    secure: false,
+    authorization: false,
+    resource_path: "/nodes",
+    params: {},
+    queryApiPathVersion: "v1.3",
+  };
+
+  it("sync does not evict a subscription whose write finished while the read was in flight", async () => {
+    const inner = new InMemoryRegistryStore();
+    let mgr!: SubscriptionManager;
+    let createdId = "";
+    let armed = false;
+    // The sync's read returns rows captured *before* a local create completes.
+    const store = new (class extends InMemoryRegistryStore {
+      override async listPersistedSubscriptions() {
+        const rows = await inner.listPersistedSubscriptions();
+        if (armed) {
+          armed = false;
+          await new Promise((r) => setTimeout(r, 5));
+          createdId = (await mgr.createSubscription(def)).id;
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        return rows;
+      }
+      override async savePersistedSubscription(
+        ...a: Parameters<InMemoryRegistryStore["savePersistedSubscription"]>
+      ) {
+        return inner.savePersistedSubscription(...a);
+      }
+    })();
+    mgr = new SubscriptionManager(testConfig(), store);
+    vi.useRealTimers();
+    armed = true;
+    await mgr.syncPersistedFromStore();
+    expect(createdId).not.toBe("");
+    expect(await mgr.count()).toBe(1);
+  });
+
+  it("refreshes persisted TTLs at most once per quarter-TTL, not on every sync tick", async () => {
+    vi.useRealTimers();
+    const store = new InMemoryRegistryStore();
+    const save = vi.spyOn(store, "savePersistedSubscription");
+    const mgr = new SubscriptionManager(testConfig(), store);
+    const sub = await mgr.createSubscription(def);
+    await mgr.attachSocket(sub.id, mockWs([]));
+    await new Promise((r) => setTimeout(r, 10)); // attach's own refresh settles
+    const afterAttach = save.mock.calls.length;
+
+    for (let i = 0; i < 50; i++) await mgr.refreshPersistedTtls();
+    expect(save.mock.calls.length).toBe(afterAttach);
+
+    // Past a quarter of the 24h TTL it refreshes once, then stays quiet again.
+    const real = Date.now();
+    const spy = vi.spyOn(Date, "now").mockReturnValue(real + 7 * 3600 * 1000);
+    await mgr.refreshPersistedTtls();
+    await mgr.refreshPersistedTtls();
+    spy.mockRestore();
+    expect(save.mock.calls.length).toBe(afterAttach + 1);
+  });
 });

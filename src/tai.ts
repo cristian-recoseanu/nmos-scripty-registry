@@ -21,6 +21,14 @@ export function taiFromDate(d: Date = new Date()): string {
 let _lastTai = "0:0";
 
 /**
+ * Per-process sub-millisecond offset (0..999,999 ns). Wall-clock TAI values have millisecond
+ * resolution, so two registry instances sharing a database would otherwise produce identical
+ * timestamps for writes in the same millisecond, and `paging.since/until` cursors cannot tell such
+ * resources apart. A random offset per process makes that collision about a million times rarer.
+ */
+const INSTANCE_NS_OFFSET = Math.floor(Math.random() * 1_000_000);
+
+/**
  * Returns a strictly monotonically increasing TAI timestamp.
  * If the wall clock would produce the same or earlier timestamp as the last
  * call, the nanosecond counter is incremented by 1 to ensure uniqueness.
@@ -28,12 +36,18 @@ let _lastTai = "0:0";
  * the same millisecond.
  */
 export function taiNow(): string {
-  const candidate = taiFromDate();
+  const [cs, cns] = taiFromDate().split(":").map(Number);
+  const candidate = `${cs}:${cns + INSTANCE_NS_OFFSET}`;
   if (compareTai(candidate, _lastTai) > 0) {
     _lastTai = candidate;
   } else {
-    const [s, ns] = _lastTai.split(":").map(Number);
-    _lastTai = `${s}:${ns + 1}`;
+    let [s, ns] = _lastTai.split(":").map(Number);
+    ns += 1;
+    if (ns >= 1_000_000_000) {
+      s += 1;
+      ns = 0;
+    }
+    _lastTai = `${s}:${ns}`;
   }
   return _lastTai;
 }

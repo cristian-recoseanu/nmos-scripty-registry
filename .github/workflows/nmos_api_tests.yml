@@ -56,6 +56,9 @@ jobs:
         # Wait for ScyllaDB to be healthy (max 3 minutes)
         timeout 180 bash -c 'until docker compose -f docker-compose-scylla.yml ps scylla | grep -q "healthy"; do sleep 5; done'
 
+    - name: ScyllaDB store integration tests
+      run: SCYLLA_TEST_HOST=127.0.0.1 npx vitest run src/store/scyllaRegistryStore.integration.test.ts
+
     - name: Start registry app
       run: |
         export PUBLIC_HTTP_BASE="http://$LocalIP:8080"

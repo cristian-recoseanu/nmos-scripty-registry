@@ -6,7 +6,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import cassandra from "cassandra-driver";
 import { InMemoryRegistryStore } from "./inMemoryRegistryStore.js";
-import { HeartbeatCleanupService } from "./heartbeatCleanupService.js";
+import {
+  backfillNodeHealth,
+  HeartbeatCleanupService,
+} from "./heartbeatCleanupService.js";
 import type { RegistryConfig } from "../config.js";
 import { taiFromDate } from "../tai.js";
 
@@ -318,5 +321,58 @@ describe("HeartbeatCleanupService", () => {
       );
       expect(diff).toBeLessThanOrEqual(1);
     });
+  });
+});
+
+describe("HeartbeatCleanupService: B4 behaviour", () => {
+  const cfg = (gcSeconds: number) =>
+    ({
+      heartbeatGcIntervalSeconds: gcSeconds,
+    }) as RegistryConfig;
+  const old = () => taiFromDate(new Date(Date.now() - 60_000));
+
+  it("skips a node whose heartbeat arrives between the scan and the delete", async () => {
+    const store = new InMemoryRegistryStore();
+    const id = cassandra.types.Uuid.random();
+    await store.upsertResource("nodes", id, "v1.3", `{"id":"${id}"}`);
+    await store.upsertHealth(id, "{}");
+    (store as any).health.set(id.toString(), {
+      json: "{}",
+      updated_tai: old(),
+    });
+
+    // The scan reports the node as stale, but by the time we re-check it has heartbeated.
+    const scan = store.listStaleNodes.bind(store);
+    store.listStaleNodes = async (cutoff: string) => {
+      const stale = await scan(cutoff);
+      await store.upsertHealth(id, "{}"); // heartbeat lands after the scan
+      return stale;
+    };
+    await new HeartbeatCleanupService(store, cfg(12)).runCleanup();
+    expect(await store.getResource("nodes", id)).not.toBeNull();
+  });
+
+  it("ticks at half the GC interval (never faster than 1 s)", () => {
+    const tick = (s: number) =>
+      (new HeartbeatCleanupService(new InMemoryRegistryStore(), cfg(s)) as any)
+        .pollMs;
+    expect(tick(12)).toBe(6000);
+    expect(tick(1)).toBe(1000);
+    expect(tick(60)).toBe(30000);
+  });
+
+  it("backfillNodeHealth gives registered nodes without a health record one, and leaves others alone", async () => {
+    const store = new InMemoryRegistryStore();
+    const a = cassandra.types.Uuid.random();
+    const b = cassandra.types.Uuid.random();
+    await store.upsertResource("nodes", a, "v1.3", `{"id":"${a}"}`);
+    await store.upsertResource("nodes", b, "v1.3", `{"id":"${b}"}`);
+    const bTai = old();
+    (store as any).health.set(b.toString(), { json: "{}", updated_tai: bTai });
+
+    expect(await backfillNodeHealth(store)).toBe(1);
+    expect(await store.getHealth(a)).not.toBeNull();
+    expect((await store.getHealth(b))?.updated_tai).toBe(bTai);
+    expect(await backfillNodeHealth(store)).toBe(0);
   });
 });

@@ -6,6 +6,7 @@
  */
 
 import type cassandra from "cassandra-driver";
+import type { ChildRef, ParentType } from "./relations.js";
 
 /**
  * All NMOS resource types in plural form.
@@ -67,6 +68,12 @@ export interface RegistryPort {
   listResources(...args: [ResourcePlural]): Promise<StoredResource[]>;
 
   /**
+   * Lists the direct children of a Node (its Devices) or of a Device (its Sources, Flows, Senders
+   * and Receivers). Used for cascade deletes. Children are returned in deletion order.
+   */
+  listChildren(...args: [ParentType, string]): Promise<ChildRef[]>;
+
+  /**
    * Creates or updates a resource. Returns created=true if created (false if updated),
    * and the server-assigned updated_tai for use in X-Paging-Timestamp responses.
    */
@@ -92,6 +99,11 @@ export interface RegistryPort {
    * Updates or creates a node health record.
    */
   upsertHealth(...args: [cassandra.types.Uuid, string]): Promise<void>;
+
+  /**
+   * Deletes a node's health record (a no-op if there is none).
+   */
+  deleteNodeHealth(...args: [cassandra.types.Uuid]): Promise<void>;
 
   /**
    * Retrieves a node's health record.

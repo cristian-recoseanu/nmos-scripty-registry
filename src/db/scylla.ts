@@ -4,6 +4,7 @@
  * This module handles establishing connections to ScyllaDB, creating the keyspace,
  * and defining the database schema for the NMOS registry (resources, change log, health, subscriptions).
  */
+import { readFileSync } from "node:fs";
 import cassandra from "cassandra-driver";
 import type { RegistryConfig } from "../config.js";
 import logger from "../logger.js";
@@ -17,20 +18,31 @@ export type Scylla = {
   shutdown(): Promise<void>;
 };
 
-/**
- * Establishes a connection to ScyllaDB and initializes the database schema.
- * Creates the keyspace, tables, and applies any necessary schema migrations.
- * Returns a Scylla wrapper with the client and shutdown handler.
- */
-export async function connectScylla(config: RegistryConfig): Promise<Scylla> {
-  logger.info("Connecting to ScyllaDB", {
-    contactPoints: config.scylla.contactPoints,
-    localDataCenter: config.scylla.localDataCenter,
-  });
-  const client = new cassandra.Client({
-    contactPoints: config.scylla.contactPoints,
-    localDataCenter: config.scylla.localDataCenter,
-    protocolOptions: { port: 9042 },
+/** Builds the driver options from the registry configuration (port, credentials, TLS). */
+export function buildClientOptions(
+  config: RegistryConfig,
+): cassandra.ClientOptions {
+  const sc = config.scylla;
+  return {
+    contactPoints: sc.contactPoints,
+    localDataCenter: sc.localDataCenter,
+    protocolOptions: { port: sc.port ?? 9042 },
+    ...(sc.username && sc.password
+      ? {
+          authProvider: new cassandra.auth.PlainTextAuthProvider(
+            sc.username,
+            sc.password,
+          ),
+        }
+      : {}),
+    ...(sc.tls
+      ? {
+          sslOptions: {
+            rejectUnauthorized: sc.tls.rejectUnauthorized,
+            ...(sc.tls.caFile ? { ca: [readFileSync(sc.tls.caFile)] } : {}),
+          },
+        }
+      : {}),
     socketOptions: { connectTimeout: 10_000 },
     pooling: {
       coreConnectionsPerHost: {
@@ -46,7 +58,23 @@ export async function connectScylla(config: RegistryConfig): Promise<Scylla> {
           60_000,
         ),
     },
+  };
+}
+
+/**
+ * Establishes a connection to ScyllaDB and initializes the database schema.
+ * Creates the keyspace, tables, and applies any necessary schema migrations.
+ * Returns a Scylla wrapper with the client and shutdown handler.
+ */
+export async function connectScylla(config: RegistryConfig): Promise<Scylla> {
+  logger.info("Connecting to ScyllaDB", {
+    contactPoints: config.scylla.contactPoints,
+    localDataCenter: config.scylla.localDataCenter,
+    port: config.scylla.port ?? 9042,
+    tls: Boolean(config.scylla.tls),
+    authenticated: Boolean(config.scylla.username),
   });
+  const client = new cassandra.Client(buildClientOptions(config));
 
   await client.connect();
   logger.info("Connected to ScyllaDB");
@@ -104,14 +132,19 @@ export async function connectScylla(config: RegistryConfig): Promise<Scylla> {
     ) WITH CLUSTERING ORDER BY (event_id ASC)
   `);
 
-  try {
+  // Older deployments created change_log without this column. Check the schema rather than
+  // swallowing whatever error ALTER raises: a failure for any other reason (permissions, timeout,
+  // schema disagreement) must stop start-up instead of leaving a table the code cannot write to.
+  const cols = await client.execute(
+    "SELECT column_name FROM system_schema.columns WHERE keyspace_name = ? AND table_name = 'change_log'",
+    [ks],
+    { prepare: true },
+  );
+  if (!cols.rows.some((r) => r.get("column_name") === "resource_api_version")) {
     await client.execute(
       `ALTER TABLE change_log ADD resource_api_version text`,
     );
     logger.info("Added resource_api_version column to change_log");
-  } catch {
-    /* column already present on older deployments */
-    logger.debug("resource_api_version column already exists in change_log");
   }
 
   logger.info("Creating persisted_subscriptions table");
@@ -122,15 +155,11 @@ export async function connectScylla(config: RegistryConfig): Promise<Scylla> {
     )
   `);
 
-  try {
-    await client.execute(
-      `ALTER TABLE change_log WITH default_time_to_live = ${config.changeLogTtlSeconds}`,
-    );
-    logger.info("Set change_log TTL", { ttl: config.changeLogTtlSeconds });
-  } catch {
-    /* TTL may already match */
-    logger.debug("change_log TTL already set");
-  }
+  // Idempotent: re-applying the same TTL is a no-op, so any error here is real.
+  await client.execute(
+    `ALTER TABLE change_log WITH default_time_to_live = ${config.changeLogTtlSeconds}`,
+  );
+  logger.info("Set change_log TTL", { ttl: config.changeLogTtlSeconds });
 
   return {
     client,
