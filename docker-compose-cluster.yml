@@ -96,7 +96,7 @@ services:
     restart: unless-stopped
 
   nginx:
-    image: nginx:1.27-alpine
+    image: nginx:1.29-alpine
     depends_on:
       registry-1:
         condition: service_started
