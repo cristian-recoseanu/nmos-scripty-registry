@@ -117,10 +117,11 @@ A Query API request for an older minor version than a resource was registered wi
 
 ### Browsing from a web browser
 
-Requests whose `Accept` header prefers `text/html` (i.e. a browser) get an HTML view of any `GET` under `/x-nmos`; every other client (no `Accept`, `*/*`, `application/json`) still gets JSON, and responses carry `Vary: Accept`. The HTML views provide:
+Requests whose `Accept` header prefers `text/html` (i.e. a browser) get an HTML view of `GET /` and of any `GET` under `/x-nmos`; every other client (no `Accept`, `*/*`, `application/json`) still gets JSON, and responses carry `Vary: Accept`. The HTML views provide:
 
+- a landing page at `/` listing the hosted services (today NMOS: the Query and Registration APIs for every supported version, with one-click links to each collection). For API clients `GET /` returns `["x-nmos/"]`. Every page's "Home" breadcrumb links back to it
 - index pages with links to API versions and collections
-- Query API collections with page size, order, `paging.since`/`until`, previous/next/first/last buttons, downgrade, attribute filters, an RQL box with examples and ancestry controls (Sources and Flows), pre-filled from the current URL
+- Query API collections with a "Per page" selector beside the paging buttons. The choice is remembered in the browser (local storage) and applied to later collection pages that do not set `paging.limit`; it carries your filters and RQL along, and also works without JavaScript through an "Apply" button. Other paging controls are in the "Query &amp; paging" panel: order, `paging.since`/`until`, previous/next/first/last buttons, downgrade, attribute filters, an RQL box with examples and ancestry controls (Sources and Flows), pre-filled from the current URL
 - formatted, collapsible JSON where `http(s)` URLs (e.g. Node `href`s, `api.endpoints` hosts, Device `controls`) and references to other resources (`node_id`, `device_id`, `parents`, ...) are clickable
 - "Raw JSON" and "Copy JSON" buttons, and errors rendered as readable pages
 

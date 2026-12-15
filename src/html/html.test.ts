@@ -1,6 +1,7 @@
 /**
  * Tests for HTML content negotiation and rendering.
  */
+import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 import cassandra from "cassandra-driver";
 import type { RegistryConfig } from "../config.js";
@@ -271,5 +272,234 @@ describe("HTML views over HTTP", () => {
     });
     expect(other.headers["content-type"]).toMatch(/^application\/json/);
     await app.close();
+  });
+});
+
+describe("site root", () => {
+  it("lists the hosted services as JSON for API clients", async () => {
+    const app = await makeApp();
+    const res = await app.inject({ method: "GET", url: "/" });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["content-type"]).toMatch(/^application\/json/);
+    expect(res.headers.vary).toMatch(/Accept/i);
+    expect(res.json()).toEqual(["x-nmos/"]);
+    await app.close();
+  });
+
+  it("serves a landing page to browsers linking every supported API version, newest first", async () => {
+    const app = await makeApp();
+    const res = await app.inject({
+      method: "GET",
+      url: "/",
+      headers: { accept: BROWSER_ACCEPT },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["content-type"]).toMatch(/^text\/html/);
+    const b = res.body;
+    expect(b).toContain("NMOS Registry");
+    for (const v of ["v1.2", "v1.3"]) {
+      expect(b).toContain(`Query API ${v}`);
+      expect(b).toContain(`Registration API ${v}`);
+      for (const c of [
+        "nodes",
+        "devices",
+        "sources",
+        "flows",
+        "senders",
+        "receivers",
+        "subscriptions",
+      ]) {
+        expect(b).toContain(`href="/x-nmos/query/${v}/${c}"`);
+      }
+    }
+    expect(b.indexOf("Query API v1.3")).toBeLessThan(
+      b.indexOf("Query API v1.2"),
+    );
+    expect(b).toContain('href="/x-nmos"');
+    expect(b).toContain('href="/healthz"');
+    // the root is the current page, so its breadcrumb is not a link
+    expect(b).toContain("<span>Home</span>");
+    await app.close();
+  });
+
+  it("makes Home link to the root from every other page", async () => {
+    const app = await makeApp();
+    for (const url of ["/x-nmos", "/x-nmos/query/v1.3/nodes"]) {
+      const res = await app.inject({
+        method: "GET",
+        url,
+        headers: { accept: BROWSER_ACCEPT },
+      });
+      expect(res.body).toContain('<a href="/">Home</a>');
+    }
+    const idx = await app.inject({
+      method: "GET",
+      url: "/x-nmos/query",
+      headers: { accept: BROWSER_ACCEPT },
+    });
+    expect(idx.body).toContain('<a href="/x-nmos">x-nmos</a>');
+    await app.close();
+  });
+});
+
+describe("page size control", () => {
+  const get = async (url: string) => {
+    const app = await makeApp();
+    const res = await app.inject({
+      method: "GET",
+      url,
+      headers: { accept: BROWSER_ACCEPT },
+    });
+    await app.close();
+    return res.body;
+  };
+
+  it("shows the effective page size, the default when none is given", async () => {
+    const b = await get("/x-nmos/query/v1.3/nodes");
+    expect(b).toMatch(
+      /<select class="pszsel" name="paging.limit"[^>]*>[^]*?<option value="50" selected>/,
+    );
+  });
+
+  it("keeps the query panel closed for a bare page size, and opens it for a real query", async () => {
+    expect(await get("/x-nmos/query/v1.3/nodes?paging.limit=10")).toContain(
+      '<details class="tools"><summary>',
+    );
+    expect(await get("/x-nmos/query/v1.3/nodes")).toContain(
+      '<details class="tools"><summary>',
+    );
+    for (const q of [
+      "query.rql=eq(label,a)",
+      "label=a",
+      "paging.order=create",
+    ]) {
+      expect(
+        await get(`/x-nmos/query/v1.3/nodes?paging.limit=10&${q}`),
+      ).toContain('<details class="tools" open>');
+    }
+  });
+
+  it("offers an unusual size that is in effect", async () => {
+    const b = await get("/x-nmos/query/v1.3/nodes?paging.limit=7");
+    expect(b).toMatch(/<option value="7" selected>/);
+  });
+
+  it("carries every other parameter through the form, but not the old limit", async () => {
+    const b = await get(
+      "/x-nmos/query/v1.3/nodes?paging.limit=10&query.rql=eq(label,a)&hostname=h1",
+    );
+    const form = /<form class="psz"[^>]*>([^]*?)<\/form>/.exec(b)?.[1] ?? "";
+    expect(form).toContain('name="query.rql" value="eq(label,a)"');
+    expect(form).toContain('name="hostname" value="h1"');
+    expect(form).not.toMatch(/<input type="hidden" name="paging.limit"/);
+  });
+
+  it("escapes carried values", async () => {
+    const b = await get("/x-nmos/query/v1.3/nodes?label=%22%3E%3Cscript%3E");
+    const form = /<form class="psz"[^>]*>([^]*?)<\/form>/.exec(b)?.[1] ?? "";
+    expect(form).not.toContain("<script>");
+    expect(form).toContain("&quot;&gt;&lt;script&gt;");
+  });
+
+  it("has a no-JavaScript fallback and is absent from non-collection pages", async () => {
+    const b = await get("/x-nmos/query/v1.3/nodes");
+    expect(b).toContain("<noscript><button");
+    expect(await get("/x-nmos/query/v1.3")).not.toContain('class="psz"');
+    expect(await get("/")).not.toContain('class="psz"');
+  });
+
+  describe("the remembered size (page script)", () => {
+    /** Runs the page's own inline script against a stub DOM and reports what it did. */
+    async function run(opts: {
+      stored: string | null;
+      search: string;
+      selected: string;
+    }) {
+      const b = await get("/x-nmos/query/v1.3/nodes");
+      const script = /<script nonce="[^"]+">([^]*?)<\/script>/.exec(b)![1];
+      const log: string[] = [];
+      const store: Record<string, string> =
+        opts.stored === null ? {} : { "nmos.pageLimit": opts.stored };
+      let onChange: (() => void) | undefined;
+      const select = {
+        value: opts.selected,
+        form: { submit: () => log.push("submit") },
+        addEventListener: (_e: string, fn: () => void) => (onChange = fn),
+      };
+      const sandbox = {
+        document: {
+          getElementById: () => null,
+          querySelectorAll: (sel: string) =>
+            sel === ".pszsel" ? [select] : [],
+        },
+        localStorage: {
+          getItem: (k: string) => store[k] ?? null,
+          setItem: (k: string, v: string) => {
+            store[k] = v;
+          },
+        },
+        location: {
+          search: opts.search,
+          pathname: "/x-nmos/query/v1.3/nodes",
+          replace: (u: string) => log.push(`replace ${u}`),
+        },
+        URLSearchParams,
+      };
+      vm.runInNewContext(script, sandbox);
+      return {
+        log,
+        store,
+        change: (v: string) => {
+          select.value = v;
+          onChange?.();
+        },
+      };
+    }
+
+    it("applies a remembered size to a page that does not set one", async () => {
+      const r = await run({ stored: "100", search: "", selected: "50" });
+      expect(r.log).toEqual([
+        "replace /x-nmos/query/v1.3/nodes?paging.limit=100",
+      ]);
+    });
+
+    it("keeps the other parameters when it applies it", async () => {
+      const r = await run({
+        stored: "100",
+        search: "?label=a",
+        selected: "50",
+      });
+      expect(r.log).toEqual([
+        "replace /x-nmos/query/v1.3/nodes?label=a&paging.limit=100",
+      ]);
+    });
+
+    it("does nothing when the URL already sets a size, or it matches, or nothing is remembered, or the value is junk", async () => {
+      expect(
+        (
+          await run({
+            stored: "100",
+            search: "?paging.limit=25",
+            selected: "25",
+          })
+        ).log,
+      ).toEqual([]);
+      expect(
+        (await run({ stored: "50", search: "", selected: "50" })).log,
+      ).toEqual([]);
+      expect(
+        (await run({ stored: null, search: "", selected: "50" })).log,
+      ).toEqual([]);
+      expect(
+        (await run({ stored: "<x>", search: "", selected: "50" })).log,
+      ).toEqual([]);
+    });
+
+    it("remembers a new choice and reloads with it", async () => {
+      const r = await run({ stored: null, search: "", selected: "50" });
+      r.change("250");
+      expect(r.store["nmos.pageLimit"]).toBe("250");
+      expect(r.log).toEqual(["submit"]);
+    });
   });
 });

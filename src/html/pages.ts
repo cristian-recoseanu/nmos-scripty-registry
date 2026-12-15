@@ -15,6 +15,8 @@ export type HtmlRequest = {
   /** Parsed JSON response body. */
   body: unknown;
   nonce: string;
+  /** API versions this registry serves, for the landing page. */
+  supportedApiVersions?: string[];
 };
 
 const COLLECTIONS = [
@@ -39,12 +41,12 @@ const RQL_EXAMPLES = [
 
 function crumbsFor(path: string): Crumb[] {
   const parts = path.split("/").filter(Boolean);
-  const crumbs: Crumb[] = [{ label: "Home", href: "/x-nmos" }];
+  if (parts.length === 0) return [{ label: "Home" }];
+  const crumbs: Crumb[] = [{ label: "Home", href: "/" }];
   let acc = "";
   parts.forEach((p, i) => {
     acc += `/${p}`;
     const last = i === parts.length - 1;
-    if (acc === "/x-nmos") return;
     crumbs.push(last ? { label: p } : { label: p, href: acc });
   });
   return crumbs;
@@ -154,7 +156,42 @@ function renderResource(r: HtmlRequest, ver: string, col: string): string {
   });
 }
 
+/** Page sizes to offer: the usual ones plus whatever is in effect right now. */
+function pageSizes(r: HtmlRequest): { sizes: number[]; current: number } {
+  const fromUrl = str(r.query["paging.limit"]);
+  const raw = fromUrl !== "" ? fromUrl : (r.headers["x-paging-limit"] ?? "50");
+  const current = Number(raw);
+  const sizes = [...PAGE_SIZES];
+  if (Number.isInteger(current) && current >= 0 && !sizes.includes(current)) {
+    sizes.push(current);
+  }
+  return { sizes: sizes.sort((a, b) => a - b), current };
+}
+
+/**
+ * "Per page" selector. A plain GET form that carries every other query parameter, so it works
+ * without JavaScript; the script submits it on change and remembers the choice in this browser.
+ */
+function pageSizeForm(r: HtmlRequest): string {
+  const { sizes, current } = pageSizes(r);
+  const carried = Object.entries(r.query)
+    .filter(([k]) => k !== "paging.limit")
+    .flatMap(([k, v]) =>
+      Array.isArray(v) ? v.map((x) => [k, x]) : [[k, v ?? ""]],
+    )
+    .map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`)
+    .join("");
+  const opts = sizes
+    .map(
+      (n) =>
+        `<option value="${n}"${n === current ? " selected" : ""}>${n}</option>`,
+    )
+    .join("");
+  return `<form class="psz" method="get" action="${esc(r.path)}">${carried}<label>Per page <select class="pszsel" name="paging.limit" title="Remembered in this browser">${opts}</select></label><noscript><button type="submit">Apply</button></noscript></form>`;
+}
+
 function pagerHtml(
+  r: HtmlRequest,
   links: Record<string, string>,
   h: HtmlRequest["headers"],
 ): string {
@@ -164,7 +201,7 @@ function pagerHtml(
       : "";
   const atStart = h["x-paging-since"] === "0:0";
   const info = `<span class="meta">since <code>${esc(h["x-paging-since"] ?? "-")}</code> · until <code>${esc(h["x-paging-until"] ?? "-")}</code> · limit <code>${esc(h["x-paging-limit"] ?? "-")}</code>${h["x-ancestry-generations"] ? ` · ancestry generations <code>${esc(h["x-ancestry-generations"])}</code>` : ""}</span>`;
-  return `<div class="pager">${btn("first", "« First")}${btn("prev", "‹ Previous (older)", atStart)}${btn("next", "Next (newer) ›")}${btn("last", "Last »")}${info}</div>`;
+  return `<div class="pager">${btn("first", "« First")}${btn("prev", "‹ Previous (older)", atStart)}${btn("next", "Next (newer) ›")}${btn("last", "Last »")}${pageSizeForm(r)}${info}</div>`;
 }
 
 function downgradeOptions(ver: string, current: string): string {
@@ -214,7 +251,9 @@ function queryForm(r: HtmlRequest, ver: string, col: string): string {
     (e) =>
       `<button type="button" class="chip" data-v="${esc(e)}">${esc(e)}</button>`,
   ).join("");
-  const active = Object.keys(q).length > 0;
+  // paging.limit alone (set by the page-size control, or remembered) is not a query worth opening
+  // the panel for.
+  const active = Object.keys(q).some((k) => k !== "paging.limit");
   return `<details class="tools"${active ? " open" : ""}><summary>Query &amp; paging</summary><form id="qform" method="get" action="${esc(r.path)}">
 <div class="grid">
 <div><label for="lim">paging.limit</label><select id="lim" name="paging.limit">${sizeOpts}</select></div>
@@ -247,12 +286,90 @@ function renderCollection(
     .join("");
   const empty =
     items.length === 0 ? `<p class="sub">No resources matched.</p>` : "";
-  const pager = pagerHtml(links, r.headers);
+  const pager = pagerHtml(r, links, r.headers);
   return renderLayout({
     title: `${col} · Query API ${ver}`,
     crumbs: crumbsFor(r.path),
     nonce: r.nonce,
     body: `<h1>${esc(col)}</h1><p class="sub">${items.length} resource${items.length === 1 ? "" : "s"} in this page · Query API ${esc(ver)}</p>${queryForm(r, ver, col)}${pager}${empty}${rawControls()}<div id="tree">${cards}</div>${rawBlock(r.body)}${items.length > 5 ? pager : ""}`,
+  });
+}
+
+type ServiceLink = { label: string; href: string };
+type Service = {
+  name: string;
+  description: string;
+  /** Link groups, each with a heading (e.g. one per API version). */
+  groups: { heading: string; note?: string; links: ServiceLink[] }[];
+};
+
+/** Newest API version first. */
+function newestFirst(versions: string[]): string[] {
+  const num = (v: string) => {
+    const m = /^v(\d+)\.(\d+)$/.exec(v);
+    return m ? Number(m[1]) * 1000 + Number(m[2]) : -1;
+  };
+  return [...versions].sort((a, b) => num(b) - num(a));
+}
+
+/**
+ * The services this site hosts. Today that is NMOS only; another service is another entry here
+ * (and another path in the root index).
+ */
+function servicesFor(versions: string[]): Service[] {
+  const ordered = newestFirst(versions);
+  return [
+    {
+      name: "NMOS",
+      description:
+        "AMWA IS-04 Discovery and Registration: Nodes register their resources, clients query them.",
+      groups: [
+        ...ordered.map((v) => ({
+          heading: `Query API ${v}`,
+          note: "Browse registered resources",
+          links: [
+            ...COLLECTIONS.map((c) => ({
+              label: c,
+              href: `/x-nmos/query/${v}/${c}`,
+            })),
+            {
+              label: "subscriptions",
+              href: `/x-nmos/query/${v}/subscriptions`,
+            },
+          ],
+        })),
+        ...ordered.map((v) => ({
+          heading: `Registration API ${v}`,
+          note: "Write-only, used by Nodes",
+          links: [{ label: "index", href: `/x-nmos/registration/${v}` }],
+        })),
+        {
+          heading: "All NMOS APIs",
+          links: [{ label: "/x-nmos", href: "/x-nmos" }],
+        },
+      ],
+    },
+  ];
+}
+
+function renderRoot(r: HtmlRequest): string {
+  const cards = servicesFor(r.supportedApiVersions ?? [])
+    .map((svc) => {
+      const groups = svc.groups
+        .map(
+          (g) =>
+            `<div class="grp"><h3>${esc(g.heading)}</h3>${g.note ? `<div class="meta">${esc(g.note)}</div>` : ""}<div class="chips2">${g.links.map((l) => `<a class="btn" href="${esc(l.href)}">${esc(l.label)}</a>`).join("")}</div></div>`,
+        )
+        .join("");
+      return `<div class="card"><h2>${esc(svc.name)}</h2><div class="meta">${esc(svc.description)}</div>${groups}</div>`;
+    })
+    .join("");
+  const status = `<p class="hint">Service status: <a href="/healthz">/healthz</a> · <a href="/readyz">/readyz</a></p>`;
+  return renderLayout({
+    title: "NMOS Registry",
+    crumbs: crumbsFor(r.path),
+    nonce: r.nonce,
+    body: `<h1>NMOS Registry</h1><p class="sub">Hosted services</p>${cards}${status}`,
   });
 }
 
@@ -269,6 +386,7 @@ function renderGeneric(r: HtmlRequest): string {
 /** Renders the HTML view for a JSON response. */
 export function renderHtmlPage(r: HtmlRequest): string {
   if (r.statusCode >= 400 && isErrorBody(r.body)) return renderError(r, r.body);
+  if (r.path === "/" && Array.isArray(r.body)) return renderRoot(r);
   if (
     Array.isArray(r.body) &&
     r.body.length > 0 &&

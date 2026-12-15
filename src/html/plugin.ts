@@ -1,7 +1,7 @@
 /**
  * Registers the hook that serves HTML views of the NMOS APIs to browsers.
  *
- * Handlers always produce JSON. For GET requests under /x-nmos whose Accept header prefers
+ * Handlers always produce JSON. For GET requests to / and under /x-nmos whose Accept header prefers
  * text/html, an onSend hook swaps the JSON payload for an HTML rendering of it. Every other client
  * receives the JSON untouched.
  *
@@ -13,13 +13,18 @@ import { prefersHtml } from "./negotiate.js";
 import { contentSecurityPolicy } from "./layout.js";
 import { renderHtmlPage } from "./pages.js";
 
-export function registerHtmlViews(app: FastifyInstance): void {
+export function registerHtmlViews(
+  app: FastifyInstance,
+  opts: { supportedApiVersions: string[] },
+): void {
   app.addHook("onSend", async (req, reply, payload) => {
     if (req.method !== "GET") return payload;
     const url = req.raw.url ?? "";
     const qi = url.indexOf("?");
     const path = qi < 0 ? url : url.slice(0, qi);
-    if (path !== "/x-nmos" && !path.startsWith("/x-nmos/")) return payload;
+    if (path !== "/" && path !== "/x-nmos" && !path.startsWith("/x-nmos/")) {
+      return payload;
+    }
 
     // The representation depends on Accept, so caches must key on it.
     const vary = reply.getHeader("vary");
@@ -67,6 +72,7 @@ export function registerHtmlViews(app: FastifyInstance): void {
       headers,
       body,
       nonce,
+      supportedApiVersions: opts.supportedApiVersions,
     });
     reply.header("Content-Type", "text/html; charset=utf-8");
     reply.header("Content-Security-Policy", contentSecurityPolicy(nonce));
