@@ -18,8 +18,13 @@ export class HeartbeatCleanupService {
   private readonly store: RegistryPort;
   private readonly config: RegistryConfig;
   private readonly intervalMs: number;
-  /** Time between cleanup runs: half the GC interval (at least 1 s), jittered per run. */
-  private readonly pollMs: number;
+  /**
+   * Time between cleanup runs. A node is collected at the first run after its timeout, so this is
+   * also how late it can be. The IS-04 conformance suite allows only one second after the timeout,
+   * so the tick must stay well under that. Each run reads one small table (node_health), so
+   * running twice a second is cheap.
+   */
+  private readonly pollMs = 500;
   private timeoutId: ReturnType<typeof setTimeout> | null = null;
   private isRunning = false;
 
@@ -30,7 +35,6 @@ export class HeartbeatCleanupService {
     this.store = store;
     this.config = config;
     this.intervalMs = config.heartbeatGcIntervalSeconds * 1000;
-    this.pollMs = Math.max(1000, Math.floor(this.intervalMs / 2));
   }
 
   /**
