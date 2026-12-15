@@ -64,15 +64,21 @@ flowchart LR
 
 All query features from [IS-04 APIs - Query Parameters](https://specs.amwa.tv/is-04/) are supported on collection endpoints:
 
-| Feature | Parameters | Notes |
-|---|---|---|
-| Pagination | `paging.since`, `paging.until`, `paging.limit`, `paging.order` | Default limit 50; `X-Paging-*` and `Link` headers. |
-| Downgrade | `query.downgrade` | Minor versions within the path's major version only. Also supported in WebSocket subscriptions. |
-| Basic queries | `?attr=value` | Dotted paths into objects and arrays (`services.type`, `tags.studio`). Duplicate parameters return `400`. |
-| RQL | `query.rql` | `and`, `or`, `not`, `eq`, `ne`, `gt`, `ge`, `lt`, `le`, `in`, `out`. Other operators return `501`, malformed or over-complex queries `400`. Also supported in subscriptions. |
-| Ancestry | `query.ancestry_id`, `query.ancestry_type`, `query.ancestry_generations` | Sources and Flows (v1.1+). Max 32 generations (`400` above); `X-Ancestry-Generations` header. Not supported in subscriptions (`501`). |
+| Feature       | Parameters                                                               | Notes                                                                                                                                                                        |
+| ------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pagination    | `paging.since`, `paging.until`, `paging.limit`, `paging.order`           | Default limit 50; `X-Paging-*` and `Link` headers.                                                                                                                           |
+| Downgrade     | `query.downgrade`                                                        | Minor versions within the path's major version only. Also supported in WebSocket subscriptions.                                                                              |
+| Basic queries | `?attr=value`                                                            | Dotted paths into objects and arrays (`services.type`, `tags.studio`). Duplicate parameters return `400`.                                                                    |
+| RQL           | `query.rql`                                                              | `and`, `or`, `not`, `eq`, `ne`, `gt`, `ge`, `lt`, `le`, `in`, `out`. Other operators return `501`, malformed or over-complex queries `400`. Also supported in subscriptions. |
+| Ancestry      | `query.ancestry_id`, `query.ancestry_type`, `query.ancestry_generations` | Sources and Flows (v1.1+). Max 32 generations (`400` above); `X-Ancestry-Generations` header. Not supported in subscriptions (`501`).                                        |
 
 Filters are applied before paging.
+
+### Read model and garbage collection
+
+Each instance keeps an in-memory copy of every resource. Query API lists, WebSocket snapshots and cascade deletes are served from it, so they do not read ScyllaDB. It is loaded at start-up and kept current from the change log the instance already polls, so a write on one instance is visible on the others after about `CHANGE_POLL_MS`. Every refresh re-reads the one resource from the database, and a periodic reconcile (`READ_MODEL_RECONCILE_SECONDS`) repairs anything an event missed, so the database stays the source of truth. Expect roughly 1–3 KB of memory per resource.
+
+Registering a Node counts as its first heartbeat. Garbage collection reads only the `node_health` table, runs at half the heartbeat interval (with jitter, so instances do not fire together), and re-checks a Node's health immediately before deleting it. Nodes registered by an older version get a health record at start-up.
 
 ### Registration validation and version translation
 
@@ -152,6 +158,7 @@ EXTERNAL_HOST=192.100.200.1 LB_PORT=8082 HEARTBEAT_GC_INTERVAL_SECONDS=12 docker
 ```
 
 and shutdown
+
 ```bash
 docker compose -f docker-compose-cluster.yml down --timeout 90 --remove-orphans
 ```
@@ -160,28 +167,33 @@ Wait until Scylla accepts CQL on `9042`, then start the registry.
 
 ### Environment variables
 
-| Variable                        | Default                   | Purpose                                                                                                                                                                                                       |
-| ------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `HOST`                          | `0.0.0.0`                 | HTTP listen address                                                                                                                                                                                           |
-| `PORT`                          | `8080`                    | HTTP listen port                                                                                                                                                                                              |
-| `NMOS_API_VERSIONS`             | `v1.2,v1.3`               | Comma-separated path versions (e.g. `v1.2,1.3`). Each value is normalised (`normalizeApiPathVersion` in `config.ts`), deduped, sorted, and mounted as `/x-nmos/registration/<v>/…` and `/x-nmos/query/<v>/…`. |
-| `PUBLIC_HTTP_BASE`              | `http://127.0.0.1:{PORT}` | Public HTTP URL for your deployment (loaded into config; use your LB URL in HA setups)                                                                                                                        |
-| `PUBLIC_WS_BASE`                | `ws://127.0.0.1:{PORT}`   | Base used when building subscription `ws_href` (set to `wss://…` behind TLS termination)                                                                                                                      |
-| `QUERY_API_SOURCE_ID`           | _(see `config.ts`)_       | UUID for `source_id` in WebSocket grains                                                                                                                                                                      |
-| `SCYLLA_CONTACT_POINTS`         | `127.0.0.1`               | Comma-separated CQL hosts                                                                                                                                                                                     |
-| `SCYLLA_LOCAL_DC`               | `datacenter1`             | Local datacenter name (must match cluster topology)                                                                                                                                                           |
-| `SCYLLA_KEYSPACE`               | `nmos_registry`           | Keyspace name                                                                                                                                                                                                 |
-| `SCYLLA_REPLICATION_FACTOR`     | `1`                       | Per-datacenter RF for `NetworkTopologyStrategy`                                                                                                                                                               |
-| `CHANGE_POLL_MS`                | `100`                     | How often each instance polls `change_log`                                                                                                                                                                    |
-| `CHANGE_LOG_TTL_SECONDS`        | `604800` (7d)             | TTL applied to `change_log` rows                                                                                                                                                                              |
-| `PERSISTED_SUBSCRIPTION_TTL_SECONDS` | `86400` (24h)        | TTL for `persisted_subscriptions` rows (refreshed periodically while sockets are connected)                                                                                                                 |
-| `HEARTBEAT_GC_INTERVAL_SECONDS` | `12`                      | Heartbeat garbage collection interval (IS-04 default)                                                                                                                                                         |
-| `MAX_SUBSCRIPTIONS`             | `1000`                    | Maximum number of Query API subscriptions; further `POST /subscriptions` get `503` with `Retry-After`                                                                                                         |
-| `SUBSCRIPTION_IDLE_TTL_SECONDS` | `60`                      | A non-persistent subscription that no WebSocket client connects to within this time is discarded on every instance                                                                                            |
-| `VALIDATE_REGISTRATIONS`        | `true`                    | Validate registered resources against the vendored AMWA IS-04 JSON schemas for the URL's API version (`400` with details on failure). Set `false` to accept non-conformant Nodes                              |
-| `REGISTRATION_BLOCK_CROSS_ORIGIN_WRITES` | `false`          | When `true`, refuse browser (`Origin`-bearing) `POST`/`DELETE` requests to the Registration API from other origins. See below                                                                              |
-| `REGISTRATION_ALLOWED_ORIGINS`  | _(none)_                  | Comma-separated origins (or `*`) still allowed to write when the block above is enabled                                                                                                                       |
-| `LOG_LEVEL`                      | `info`                    | Logging level (e.g., `info`, `debug`, `warn`, `error`)                                                                                                                                                        |
+| Variable                                 | Default                   | Purpose                                                                                                                                                                                                       |
+| ---------------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HOST`                                   | `0.0.0.0`                 | HTTP listen address                                                                                                                                                                                           |
+| `PORT`                                   | `8080`                    | HTTP listen port                                                                                                                                                                                              |
+| `NMOS_API_VERSIONS`                      | `v1.2,v1.3`               | Comma-separated path versions (e.g. `v1.2,1.3`). Each value is normalised (`normalizeApiPathVersion` in `config.ts`), deduped, sorted, and mounted as `/x-nmos/registration/<v>/…` and `/x-nmos/query/<v>/…`. |
+| `PUBLIC_HTTP_BASE`                       | `http://127.0.0.1:{PORT}` | Public HTTP URL for your deployment (loaded into config; use your LB URL in HA setups)                                                                                                                        |
+| `PUBLIC_WS_BASE`                         | `ws://127.0.0.1:{PORT}`   | Base used when building subscription `ws_href` (set to `wss://…` behind TLS termination)                                                                                                                      |
+| `QUERY_API_SOURCE_ID`                    | _(see `config.ts`)_       | UUID for `source_id` in WebSocket grains                                                                                                                                                                      |
+| `SCYLLA_CONTACT_POINTS`                  | `127.0.0.1`               | Comma-separated CQL hosts                                                                                                                                                                                     |
+| `SCYLLA_LOCAL_DC`                        | `datacenter1`             | Local datacenter name (must match cluster topology)                                                                                                                                                           |
+| `SCYLLA_KEYSPACE`                        | `nmos_registry`           | Keyspace name                                                                                                                                                                                                 |
+| `SCYLLA_REPLICATION_FACTOR`              | `1`                       | Per-datacenter RF for `NetworkTopologyStrategy`                                                                                                                                                               |
+| `SCYLLA_PORT`                            | `9042`                    | CQL native-transport port                                                                                                                                                                                     |
+| `SCYLLA_USERNAME` / `SCYLLA_PASSWORD`    | _(unset)_                 | Plain-text authentication; must be set together                                                                                                                                                               |
+| `SCYLLA_TLS`                             | `false`                   | Encrypt the CQL connection. `SCYLLA_TLS_CA_FILE` (PEM bundle to trust) and `SCYLLA_TLS_REJECT_UNAUTHORIZED` (default `true`) refine it                                                                        |
+| `CHANGE_POLL_MS`                         | `100`                     | How often each instance polls `change_log`                                                                                                                                                                    |
+| `CHANGE_LOG_TTL_SECONDS`                 | `604800` (7d)             | TTL applied to `change_log` rows                                                                                                                                                                              |
+| `PERSISTED_SUBSCRIPTION_TTL_SECONDS`     | `86400` (24h)             | TTL for `persisted_subscriptions` rows (refreshed periodically while sockets are connected)                                                                                                                   |
+| `HEARTBEAT_GC_INTERVAL_SECONDS`          | `12`                      | Heartbeat garbage collection interval (IS-04 default)                                                                                                                                                         |
+| `MAX_SUBSCRIPTIONS`                      | `1000`                    | Maximum number of Query API subscriptions; further `POST /subscriptions` get `503` with `Retry-After`                                                                                                         |
+| `READ_MODEL_RECONCILE_SECONDS`           | `60`                      | How often the in-memory read model is compared with the database and repaired (`0` disables, otherwise min 5)                                                                                                 |
+| `SUBSCRIPTION_SYNC_MS`                   | `2000`                    | How often each instance reconciles persisted subscriptions from the database (min 100). Subscriptions created on another instance are fetched on demand, so this only bounds how fast deletions converge      |
+| `SUBSCRIPTION_IDLE_TTL_SECONDS`          | `60`                      | A non-persistent subscription that no WebSocket client connects to within this time is discarded on every instance                                                                                            |
+| `VALIDATE_REGISTRATIONS`                 | `true`                    | Validate registered resources against the vendored AMWA IS-04 JSON schemas for the URL's API version (`400` with details on failure). Set `false` to accept non-conformant Nodes                              |
+| `REGISTRATION_BLOCK_CROSS_ORIGIN_WRITES` | `false`                   | When `true`, refuse browser (`Origin`-bearing) `POST`/`DELETE` requests to the Registration API from other origins. See below                                                                                 |
+| `REGISTRATION_ALLOWED_ORIGINS`           | _(none)_                  | Comma-separated origins (or `*`) still allowed to write when the block above is enabled                                                                                                                       |
+| `LOG_LEVEL`                              | `info`                    | Logging level (e.g., `info`, `debug`, `warn`, `error`)                                                                                                                                                        |
 
 #### Registration API and browsers
 
@@ -212,14 +224,14 @@ BASE_URL=http://127.0.0.1:8080 NODE_COUNT=10000 SPAWN_RATE=100 \
 
 ### Parameters
 
-| Variable | Default | Description |
-| --- | --- | --- |
-| `BASE_URL` | `http://127.0.0.1:8080` | Target registry URL |
-| `NODE_COUNT` | `1000` | Total number of nodes to simulate |
-| `SPAWN_RATE` | `50` | Nodes spawned per second during ramp-up |
-| `HEARTBEAT_INTERVAL_S` | `5` | Seconds between heartbeats per node (IS-04 spec) |
-| `RUN_DURATION_S` | `120` | Seconds to sustain heartbeats after all nodes are registered |
-| `API_VERSION` | `v1.3` | NMOS Registration API version |
+| Variable               | Default                 | Description                                                  |
+| ---------------------- | ----------------------- | ------------------------------------------------------------ |
+| `BASE_URL`             | `http://127.0.0.1:8080` | Target registry URL                                          |
+| `NODE_COUNT`           | `1000`                  | Total number of nodes to simulate                            |
+| `SPAWN_RATE`           | `50`                    | Nodes spawned per second during ramp-up                      |
+| `HEARTBEAT_INTERVAL_S` | `5`                     | Seconds between heartbeats per node (IS-04 spec)             |
+| `RUN_DURATION_S`       | `120`                   | Seconds to sustain heartbeats after all nodes are registered |
+| `API_VERSION`          | `v1.3`                  | NMOS Registration API version                                |
 
 ### How it works
 

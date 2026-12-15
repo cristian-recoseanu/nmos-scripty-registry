@@ -11,7 +11,14 @@ import type {
   RegistryPort,
   ResourcePlural,
 } from "./registryPort.js";
-import { timeUuidAtHourStart, utcHourBucket } from "./timeBuckets.js";
+import { KeyedMutex } from "./keyedMutex.js";
+import {
+  cascadeDeleteNode,
+  scanChildren,
+  type ChildRef,
+  type ParentType,
+} from "./relations.js";
+import { newChangeKey, timeUuidAtHourStart } from "./timeBuckets.js";
 import logger from "../logger.js";
 
 const UPSERT_RESOURCE = `
@@ -57,7 +64,6 @@ const SELECT_ALL_PERSISTED_SUBS = `SELECT id, json FROM persisted_subscriptions`
 const SELECT_PERSISTED_SUB = `SELECT id, json FROM persisted_subscriptions WHERE id = ?`;
 
 const SELECT_STALE_NODES = `SELECT node_id, updated_tai FROM node_health`;
-const SELECT_ALL_NODES = `SELECT id, updated_tai FROM resources WHERE resource_type = 'nodes'`;
 const DELETE_NODE_HEALTH = `DELETE FROM node_health WHERE node_id = ?`;
 
 /**
@@ -67,8 +73,28 @@ const DELETE_NODE_HEALTH = `DELETE FROM node_health WHERE node_id = ?`;
 export class ScyllaRegistryStore implements RegistryPort {
   private readonly client: cassandra.Client;
 
+  /** Serialises writes to the same resource within this process. */
+  private readonly writeLocks = new KeyedMutex();
+
   constructor(client: cassandra.Client) {
     this.client = client;
+  }
+
+  /**
+   * Reads *every* row a query matches.
+   *
+   * `client.execute()` on its own returns only the first page (the driver's default `fetchSize` is
+   * 5000), silently dropping the rest. Iterating the result set fetches the following pages, so use
+   * this for any query that is not bounded by a primary key or LIMIT.
+   */
+  private async selectAll(
+    query: string,
+    params: unknown[],
+  ): Promise<cassandra.types.Row[]> {
+    const res = await this.client.execute(query, params, { prepare: true });
+    const rows: cassandra.types.Row[] = [];
+    for await (const row of res) rows.push(row);
+    return rows;
   }
 
   /**
@@ -100,10 +126,8 @@ export class ScyllaRegistryStore implements RegistryPort {
    * Lists all resources of a given type from ScyllaDB.
    */
   async listResources(type: ResourcePlural) {
-    const res = await this.client.execute(SELECT_TYPE, [type], {
-      prepare: true,
-    });
-    return res.rows.map((row) => ({
+    const rows = await this.selectAll(SELECT_TYPE, [type]);
+    return rows.map((row) => ({
       id: row.get("id") as cassandra.types.Uuid,
       api_version: row.get("api_version"),
       json: row.get("json"),
@@ -114,7 +138,15 @@ export class ScyllaRegistryStore implements RegistryPort {
 
   /**
    * Creates or updates a resource in ScyllaDB.
-   * Uses a batch operation to update the resource and append to the change log atomically.
+   *
+   * Writes to one resource are serialised within the process, so `created` and the change log's
+   * `pre_json` are right even when a Node re-registers while a previous request is in flight. The
+   * resource row and its change-log row are written in one batch.
+   *
+   * Known limit: this is not coordinated between registry instances. Two instances creating the
+   * same resource at the same instant both report `created` and both log a "create" event. A
+   * lightweight transaction would fix that, but Scylla does not support LWT on tablets keyspaces
+   * (the default since 6.x), so it is deliberately not used.
    */
   async upsertResource(
     type: ResourcePlural,
@@ -122,36 +154,59 @@ export class ScyllaRegistryStore implements RegistryPort {
     apiVersion: string,
     json: string,
   ): Promise<{ created: boolean; updated_tai: string }> {
-    const now = taiNow();
-    const prev = await this.getResource(type, id);
-    const createdTai = prev?.created_tai ?? now;
-    const isCreate = !prev;
-    const queries: Array<{ query: string; params?: unknown[] }> = [
-      {
-        query: UPSERT_RESOURCE,
-        params: [type, id, apiVersion, json, createdTai, now],
-      },
-      {
-        query: INSERT_CHANGE,
-        params: [
-          utcHourBucket(),
-          cassandra.types.TimeUuid.now(),
-          type,
-          id,
-          isCreate ? "create" : "update",
-          prev?.json ?? null,
-          json,
-          apiVersion,
+    return this.writeLocks.run(`${type}/${id.toString()}`, async () => {
+      const now = taiNow();
+      const prev = await this.getResource(type, id);
+      const isCreate = !prev;
+      await this.client.batch(
+        [
+          {
+            query: UPSERT_RESOURCE,
+            params: [type, id, apiVersion, json, prev?.created_tai ?? now, now],
+          },
+          this.changeInsert(
+            type,
+            id,
+            isCreate ? "create" : "update",
+            prev?.json ?? null,
+            json,
+            apiVersion,
+          ),
         ],
-      },
-    ];
-    await this.client.batch(queries, { prepare: true });
-    logger.debug("Resource upserted in Scylla", {
-      type,
-      id: id.toString(),
-      action: isCreate ? "create" : "update",
+        { prepare: true },
+      );
+      logger.debug("Resource upserted in Scylla", {
+        type,
+        id: id.toString(),
+        action: isCreate ? "create" : "update",
+      });
+      return { created: isCreate, updated_tai: now };
     });
-    return { created: isCreate, updated_tai: now };
+  }
+
+  /** Builds a change-log insert whose hour bucket matches its timeuuid. */
+  private changeInsert(
+    type: ResourcePlural,
+    id: cassandra.types.Uuid,
+    action: "create" | "update" | "delete",
+    preJson: string | null,
+    postJson: string | null,
+    apiVersion: string,
+  ): { query: string; params: unknown[] } {
+    const { hourBucket, eventId } = newChangeKey();
+    return {
+      query: INSERT_CHANGE,
+      params: [
+        hourBucket,
+        eventId,
+        type,
+        id,
+        action,
+        preJson,
+        postJson,
+        apiVersion,
+      ],
+    };
   }
 
   /**
@@ -162,29 +217,26 @@ export class ScyllaRegistryStore implements RegistryPort {
     type: ResourcePlural,
     id: cassandra.types.Uuid,
   ): Promise<boolean> {
-    const prev = await this.getResource(type, id);
-    if (!prev) return false;
-    await this.client.batch(
-      [
-        { query: DELETE_RESOURCE, params: [type, id] },
-        {
-          query: INSERT_CHANGE,
-          params: [
-            utcHourBucket(),
-            cassandra.types.TimeUuid.now(),
+    return this.writeLocks.run(`${type}/${id.toString()}`, async () => {
+      const prev = await this.getResource(type, id);
+      if (!prev) return false;
+      await this.client.batch(
+        [
+          { query: DELETE_RESOURCE, params: [type, id] },
+          this.changeInsert(
             type,
             id,
             "delete",
             prev.json,
             null,
             prev.api_version,
-          ],
-        },
-      ],
-      { prepare: true },
-    );
-    logger.debug("Resource deleted from Scylla", { type, id: id.toString() });
-    return true;
+          ),
+        ],
+        { prepare: true },
+      );
+      logger.debug("Resource deleted from Scylla", { type, id: id.toString() });
+      return true;
+    });
   }
 
   /**
@@ -282,137 +334,54 @@ export class ScyllaRegistryStore implements RegistryPort {
   async listPersistedSubscriptions(): Promise<
     Array<{ id: cassandra.types.Uuid; json: string }>
   > {
-    const res = await this.client.execute(SELECT_ALL_PERSISTED_SUBS, [], {
-      prepare: true,
-    });
-    return res.rows.map((row) => ({
+    const rows = await this.selectAll(SELECT_ALL_PERSISTED_SUBS, []);
+    return rows.map((row) => ({
       id: row.get("id"),
       json: row.get("json"),
     }));
   }
 
   /**
-   * Lists nodes with stale health records for garbage collection.
-   * Includes nodes without health records and orphaned health records.
+   * Lists nodes whose last heartbeat is at or before the cutoff.
+   *
+   * Reads only `node_health` (one small row per node). A Node gets a health row when it registers
+   * (see the Registration API) and at start-up for nodes registered before that was the case, so
+   * there is no need to also scan the resources table. Health rows without a Node are returned
+   * too; deleting them is how orphans are cleaned up.
    */
   async listStaleNodes(
     cutoffTai: string,
   ): Promise<Array<{ id: cassandra.types.Uuid; updated_tai: string }>> {
-    // Get all nodes with health records
-    const healthRes = await this.client.execute(SELECT_STALE_NODES, [], {
-      prepare: true,
-    });
-    const nodesWithHealth = new Map<
-      string,
-      { id: cassandra.types.Uuid; updated_tai: string }
-    >();
-
-    for (const row of healthRes.rows) {
-      const nodeId = row.get("node_id");
-      const updatedTai = row.get("updated_tai");
-      nodesWithHealth.set(nodeId.toString(), {
-        id: nodeId,
-        updated_tai: updatedTai,
-      });
-    }
-
-    // Get all nodes from resources table
-    const nodesRes = await this.client.execute(SELECT_ALL_NODES, [], {
-      prepare: true,
-    });
-    const nodeIds = new Set<string>();
-    const staleNodes: Array<{ id: cassandra.types.Uuid; updated_tai: string }> =
-      [];
-
-    for (const row of nodesRes.rows) {
-      const nodeId = row.get("id");
-      const nodeIdStr = nodeId.toString();
-      nodeIds.add(nodeIdStr);
-
-      const healthRecord = nodesWithHealth.get(nodeIdStr);
-
-      if (!healthRecord) {
-        // Node has no health record: use its registration time as the baseline.
-        // Only stale if it was registered before the cutoff.
-        const nodeUpdatedTai: string = row.get("updated_tai");
-        if (compareTai(nodeUpdatedTai, cutoffTai) <= 0) {
-          staleNodes.push({ id: nodeId, updated_tai: nodeUpdatedTai });
-        }
-      } else if (compareTai(healthRecord.updated_tai, cutoffTai) <= 0) {
-        // Node has stale health record
-        staleNodes.push(healthRecord);
+    const rows = await this.selectAll(SELECT_STALE_NODES, []);
+    const stale: Array<{ id: cassandra.types.Uuid; updated_tai: string }> = [];
+    for (const row of rows) {
+      const updatedTai: string = row.get("updated_tai");
+      if (compareTai(updatedTai, cutoffTai) <= 0) {
+        stale.push({ id: row.get("node_id"), updated_tai: updatedTai });
       }
     }
+    return stale;
+  }
 
-    // Also check for orphaned health records (health without corresponding node resource)
-    for (const [nodeIdStr, healthRecord] of nodesWithHealth) {
-      if (!nodeIds.has(nodeIdStr)) {
-        // Health record exists but node doesn't - treat as stale
-        staleNodes.push(healthRecord);
-      }
-    }
+  async deleteNodeHealth(nodeId: cassandra.types.Uuid): Promise<void> {
+    await this.client.execute(DELETE_NODE_HEALTH, [nodeId], { prepare: true });
+  }
 
-    return staleNodes;
+  /** Direct children of a Node or Device (a scan; use CachedRegistryStore for an index). */
+  listChildren(parentType: ParentType, parentId: string): Promise<ChildRef[]> {
+    return scanChildren(this, parentType, parentId);
   }
 
   /**
-   * Deletes all resources associated with a node (node + child resources).
-   * Follows the correct deletion order: receivers, senders, flows, sources, devices, then node.
+   * Deletes all resources associated with a node: each device's children, the devices, then the
+   * node and its health record.
    */
   async deleteResourcesByNode(
     nodeId: cassandra.types.Uuid,
   ): Promise<ResourcePlural[]> {
-    // First, get the node to find all associated resources
-    const node = await this.getResource("nodes", nodeId);
-    if (!node) {
-      // Delete health record anyway if it exists
-      await this.client.execute(DELETE_NODE_HEALTH, [nodeId], {
-        prepare: true,
-      });
-      return [];
-    }
-
-    const deletedTypes: ResourcePlural[] = [];
-
-    // Delete child resources in correct order (receivers, senders, flows, sources, devices)
-    const childTypes: ResourcePlural[] = [
-      "receivers",
-      "senders",
-      "flows",
-      "sources",
-      "devices",
-    ];
-
-    for (const type of childTypes) {
-      const resources = await this.listResources(type);
-      for (const resource of resources) {
-        const resourceData = JSON.parse(resource.json);
-
-        // Check if this resource belongs to the node
-        if (type === "devices" && resourceData.node_id === nodeId.toString()) {
-          await this.deleteResource(type, resource.id);
-          deletedTypes.push(type);
-        } else if (type !== "devices") {
-          // For sources, flows, senders, receivers - check device_id
-          const device = await this.getResource(
-            "devices",
-            cassandra.types.Uuid.fromString(resourceData.device_id),
-          );
-          if (device && JSON.parse(device.json).node_id === nodeId.toString()) {
-            await this.deleteResource(type, resource.id);
-            deletedTypes.push(type);
-          }
-        }
-      }
-    }
-
-    // Delete the node itself
-    await this.deleteResource("nodes", nodeId);
-    deletedTypes.push("nodes");
-
-    // Delete health record
-    await this.client.execute(DELETE_NODE_HEALTH, [nodeId], { prepare: true });
-
+    const deletedTypes = await cascadeDeleteNode(this, nodeId);
+    // Always drop the health record, even if the node itself was already gone.
+    await this.deleteNodeHealth(nodeId);
     logger.info("Deleted resources by node from Scylla", {
       nodeId: nodeId.toString(),
       deletedTypes,

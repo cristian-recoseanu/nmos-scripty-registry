@@ -76,6 +76,8 @@ type Internal = {
    * Used to skip premature deletion when a DB snapshot predates the subscription write.
    */
   syncedAt: number;
+  /** When the persisted row's TTL was last re-written (Date.now()); undefined = never by us. */
+  ttlRefreshedAt?: number;
   sockets: Set<WebSocket>;
   socketStates: Map<
     WebSocket,
@@ -442,13 +444,25 @@ export class SubscriptionManager implements SubscriptionEventSink {
    * is still connected.
    */
   async refreshPersistedTtls(): Promise<void> {
+    // Re-writing every connected subscription's row on every sync tick would be a write storm.
+    // Refreshing at a quarter of the TTL keeps rows alive with a wide safety margin.
+    const refreshAfterMs =
+      (this.config.persistedSubscriptionTtlSeconds * 1000) / 4;
+    const now = Date.now();
     for (const [id, internal] of this.subs.entries()) {
       if (internal.sockets.size === 0) continue;
+      if (
+        internal.ttlRefreshedAt !== undefined &&
+        now - internal.ttlRefreshedAt < refreshAfterMs
+      ) {
+        continue;
+      }
       await this.store.savePersistedSubscription(
         cassandra.types.Uuid.fromString(id),
         JSON.stringify(internal.def),
         this.config.persistedSubscriptionTtlSeconds,
       );
+      internal.ttlRefreshedAt = now;
     }
   }
 
@@ -457,6 +471,9 @@ export class SubscriptionManager implements SubscriptionEventSink {
    * Adds new subscriptions, updates existing ones, and removes deleted ones.
    */
   async syncPersistedFromStore(): Promise<void> {
+    // Taken before the read: a subscription whose write completed after this instant may be
+    // missing from the rows below purely because the read started earlier.
+    const snapshotAt = Date.now();
     const rows = await this.store.listPersistedSubscriptions();
     const fallbackVersion =
       this.config.supportedApiVersions[
@@ -472,7 +489,6 @@ export class SubscriptionManager implements SubscriptionEventSink {
       remoteById.set(def.id, def);
     }
 
-    const snapshotAt = Date.now();
     // Remove any locally-known persisted subscriptions that disappeared from the DB.
     // Skip entries whose syncedAt is newer than the snapshot time: the DB query was
     // issued before savePersistedSubscription completed, so the absence is a stale read.
@@ -588,6 +604,9 @@ export class SubscriptionManager implements SubscriptionEventSink {
         JSON.stringify(s.def),
         this.config.persistedSubscriptionTtlSeconds,
       )
+      .then(() => {
+        s.ttlRefreshedAt = Date.now();
+      })
       .catch((err: unknown) => {
         logger.warn("Failed to refresh subscription TTL on attach", {
           defId,

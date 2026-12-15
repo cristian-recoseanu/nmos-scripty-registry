@@ -89,32 +89,15 @@ export const registrationRoutes: FastifyPluginAsync<{
   const { store, apiPathVersion: version, validator } = opts;
   const mutationLock = new MutationLock();
 
-  const deviceChildTypes: ResourcePlural[] = [
-    "receivers",
-    "senders",
-    "flows",
-    "sources",
-  ];
-
   const deleteChildrenByDevice = async (deviceId: string) => {
-    for (const childType of deviceChildTypes) {
-      const rows = await store.listResources(childType);
-      for (const row of rows) {
-        const data = JSON.parse(row.json) as Record<string, unknown>;
-        if (data.device_id === deviceId) {
-          await store.deleteResource(childType, row.id);
-        }
-      }
+    for (const child of await store.listChildren("devices", deviceId)) {
+      await store.deleteResource(child.type, child.id);
     }
   };
 
   const deleteChildrenByNode = async (nodeId: string) => {
-    const devices = await store.listResources("devices");
-    for (const device of devices) {
-      const data = JSON.parse(device.json) as Record<string, unknown>;
-      if (data.node_id !== nodeId) continue;
-      const deviceId = device.id.toString();
-      await deleteChildrenByDevice(deviceId);
+    for (const device of await store.listChildren("nodes", nodeId)) {
+      await deleteChildrenByDevice(device.id.toString());
       await store.deleteResource("devices", device.id);
     }
   };
@@ -264,6 +247,9 @@ export const registrationRoutes: FastifyPluginAsync<{
         version,
         json,
       );
+      // Registering a Node counts as its first heartbeat. Garbage collection only looks at health
+      // records, so every Node needs one from the moment it exists.
+      if (plural === "nodes") await store.upsertHealth(id, "{}");
       const loc = resourceLocation(version, plural, idRaw);
       void reply.header("Location", loc);
       void reply.header("X-Paging-Timestamp", updated_tai);

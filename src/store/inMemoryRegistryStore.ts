@@ -11,7 +11,13 @@ import type {
   RegistryPort,
   ResourcePlural,
 } from "./registryPort.js";
-import { timeUuidAtHourStart, utcHourBucket } from "./timeBuckets.js";
+import { newChangeKey, timeUuidAtHourStart } from "./timeBuckets.js";
+import {
+  cascadeDeleteNode,
+  scanChildren,
+  type ChildRef,
+  type ParentType,
+} from "./relations.js";
 import logger from "../logger.js";
 
 /**
@@ -95,6 +101,21 @@ export class InMemoryRegistryStore implements RegistryPort {
     return out;
   }
 
+  deleteNodeHealth(nodeId: cassandra.types.Uuid): Promise<void> {
+    this.health.delete(nodeId.toString());
+    return Promise.resolve();
+  }
+
+  /** Direct children of a Node or Device (a scan; this store has no index). */
+  listChildren(parentType: ParentType, parentId: string): Promise<ChildRef[]> {
+    return scanChildren(this, parentType, parentId);
+  }
+
+  /** Test hook: appends an arbitrary change event (e.g. one that becomes visible late). */
+  insertChangeForTest(row: ChangeEventRow) {
+    this.appendChange(row);
+  }
+
   /**
    * Appends a change event to the in-memory change log.
    */
@@ -126,10 +147,10 @@ export class InMemoryRegistryStore implements RegistryPort {
       created_tai: createdTai,
       updated_tai: now,
     });
-    const bucket = utcHourBucket();
+    const changeKey = newChangeKey();
     this.appendChange({
-      hour_bucket: bucket,
-      event_id: cassandra.types.TimeUuid.now(),
+      hour_bucket: changeKey.hourBucket,
+      event_id: changeKey.eventId,
       resource_type: type,
       resource_id: id,
       action: isCreate ? "create" : "update",
@@ -156,9 +177,10 @@ export class InMemoryRegistryStore implements RegistryPort {
     const prev = this.resources.get(key);
     if (!prev) return false;
     this.resources.delete(key);
+    const changeKey = newChangeKey();
     this.appendChange({
-      hour_bucket: utcHourBucket(),
-      event_id: cassandra.types.TimeUuid.now(),
+      hour_bucket: changeKey.hourBucket,
+      event_id: changeKey.eventId,
       resource_type: type,
       resource_id: id,
       action: "delete",
@@ -304,55 +326,15 @@ export class InMemoryRegistryStore implements RegistryPort {
   }
 
   /**
-   * Deletes all resources associated with a node from memory.
+   * Deletes all resources associated with a node from memory (children first, then the node).
    */
   async deleteResourcesByNode(
     nodeId: cassandra.types.Uuid,
   ): Promise<ResourcePlural[]> {
     const nodeIdStr = nodeId.toString();
-    const deletedTypes: ResourcePlural[] = [];
-
-    // Delete child resources in correct order (receivers, senders, flows, sources, devices)
-    const childTypes: ResourcePlural[] = [
-      "receivers",
-      "senders",
-      "flows",
-      "sources",
-      "devices",
-    ];
-
-    for (const type of childTypes) {
-      const resources = await this.listResources(type);
-      for (const resource of resources) {
-        const resourceData = JSON.parse(resource.json);
-
-        // Check if this resource belongs to the node
-        if (type === "devices" && resourceData.node_id === nodeIdStr) {
-          await this.deleteResource(type, resource.id);
-          deletedTypes.push(type);
-        } else if (type !== "devices") {
-          // For sources, flows, senders, receivers - check device_id
-          const device = await this.getResource(
-            "devices",
-            cassandra.types.Uuid.fromString(resourceData.device_id),
-          );
-          if (device && JSON.parse(device.json).node_id === nodeIdStr) {
-            await this.deleteResource(type, resource.id);
-            deletedTypes.push(type);
-          }
-        }
-      }
-    }
-
-    // Delete the node itself
-    const nodeDeleted = await this.deleteResource("nodes", nodeId);
-    if (nodeDeleted) {
-      deletedTypes.push("nodes");
-    }
-
-    // Delete health record (always delete, even if node didn't exist)
-    this.health.delete(nodeIdStr);
-
+    const deletedTypes = await cascadeDeleteNode(this, nodeId);
+    // Always drop the health record, even if the node itself was already gone.
+    await this.deleteNodeHealth(nodeId);
     logger.info("Deleted resources by node from memory store", {
       nodeId: nodeIdStr,
       deletedTypes,

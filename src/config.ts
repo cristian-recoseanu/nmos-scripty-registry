@@ -31,6 +31,13 @@ export type RegistryConfig = {
     localDataCenter: string;
     keyspace: string;
     replicationFactor: number;
+    /** CQL native-transport port (default 9042). */
+    port?: number;
+    /** Plain-text authentication; both or neither of username/password. */
+    username?: string;
+    password?: string;
+    /** Encrypt the connection. `caFile` is a PEM bundle to trust instead of the system store. */
+    tls?: { caFile?: string; rejectUnauthorized: boolean };
   };
   changePollMs: number;
   changeLogTtlSeconds: number;
@@ -48,6 +55,17 @@ export type RegistryConfig = {
    * connecting before it is discarded cluster-wide. Default 60 seconds.
    */
   subscriptionIdleTtlSeconds?: number;
+  /**
+   * How often each instance reconciles persisted subscriptions from the database (ms). Default
+   * 2000. Subscriptions created on another instance are also fetched on demand, so this only
+   * bounds how quickly deletions and listings converge.
+   */
+  subscriptionSyncMs?: number;
+  /**
+   * How often the in-memory read model is compared with the database and repaired (seconds).
+   * Default 60; 0 disables.
+   */
+  readModelReconcileSeconds?: number;
   /**
    * Validate registered resources against the AMWA IS-04 JSON schemas for the API version they are
    * registered under (400 on failure). Default true; set false to accept non-conformant Nodes.
@@ -114,6 +132,40 @@ export function parseSupportedApiVersions(raw: string): string[] {
 }
 
 /**
+ * Rejects Scylla settings that would produce broken or unsafe CQL. The keyspace and datacenter
+ * names are interpolated into DDL (CQL cannot bind them), so they are restricted to the characters
+ * Cassandra itself allows in unquoted names.
+ */
+export function validateScyllaSettings(s: {
+  keyspace: string;
+  localDataCenter: string;
+  replicationFactor: number;
+  port: number;
+  username?: string;
+  password?: string;
+}): void {
+  if (!/^[A-Za-z][A-Za-z0-9_]{0,47}$/.test(s.keyspace)) {
+    throw new Error(
+      `SCYLLA_KEYSPACE "${s.keyspace}" is invalid: use letters, digits and underscores, starting with a letter (max 48)`,
+    );
+  }
+  if (!/^[A-Za-z0-9_.-]{1,64}$/.test(s.localDataCenter)) {
+    throw new Error(
+      `SCYLLA_LOCAL_DC "${s.localDataCenter}" is invalid: use letters, digits, '_', '-' and '.'`,
+    );
+  }
+  if (!Number.isInteger(s.replicationFactor) || s.replicationFactor < 1) {
+    throw new Error("SCYLLA_REPLICATION_FACTOR must be a positive integer");
+  }
+  if (!Number.isInteger(s.port) || s.port < 1 || s.port > 65535) {
+    throw new Error("SCYLLA_PORT must be an integer between 1 and 65535");
+  }
+  if (Boolean(s.username) !== Boolean(s.password)) {
+    throw new Error("SCYLLA_USERNAME and SCYLLA_PASSWORD must be set together");
+  }
+}
+
+/**
  * Loads the application configuration from environment variables.
  * Reads all required and optional settings, applies defaults, and validates the configuration.
  * Returns a fully populated RegistryConfig object.
@@ -143,6 +195,28 @@ export function loadConfig(): RegistryConfig {
   const replicationFactor = Number(
     envOptional("SCYLLA_REPLICATION_FACTOR", "1"),
   );
+  const scyllaPort = Number(envOptional("SCYLLA_PORT", "9042"));
+  const username = envOptional("SCYLLA_USERNAME", "") || undefined;
+  const password = envOptional("SCYLLA_PASSWORD", "") || undefined;
+  const tlsOn =
+    envOptional("SCYLLA_TLS", "false").trim().toLowerCase() === "true";
+  const tls = tlsOn
+    ? {
+        caFile: envOptional("SCYLLA_TLS_CA_FILE", "") || undefined,
+        rejectUnauthorized:
+          envOptional("SCYLLA_TLS_REJECT_UNAUTHORIZED", "true")
+            .trim()
+            .toLowerCase() !== "false",
+      }
+    : undefined;
+  validateScyllaSettings({
+    keyspace,
+    localDataCenter,
+    replicationFactor,
+    port: scyllaPort,
+    username,
+    password,
+  });
   const changePollMs = Number(envOptional("CHANGE_POLL_MS", "100"));
   const changeLogTtlSeconds = Number(
     envOptional("CHANGE_LOG_TTL_SECONDS", String(7 * 24 * 3600)),
@@ -155,6 +229,21 @@ export function loadConfig(): RegistryConfig {
   );
 
   const maxSubscriptions = Number(envOptional("MAX_SUBSCRIPTIONS", "1000"));
+  const subscriptionSyncMs = Number(
+    envOptional("SUBSCRIPTION_SYNC_MS", "2000"),
+  );
+  if (!Number.isFinite(subscriptionSyncMs) || subscriptionSyncMs < 100) {
+    throw new Error("SUBSCRIPTION_SYNC_MS must be a number >= 100");
+  }
+  const readModelReconcileSeconds = Number(
+    envOptional("READ_MODEL_RECONCILE_SECONDS", "60"),
+  );
+  if (
+    !Number.isFinite(readModelReconcileSeconds) ||
+    (readModelReconcileSeconds !== 0 && readModelReconcileSeconds < 5)
+  ) {
+    throw new Error("READ_MODEL_RECONCILE_SECONDS must be 0 or >= 5");
+  }
   const subscriptionIdleTtlSeconds = Number(
     envOptional("SUBSCRIPTION_IDLE_TTL_SECONDS", "60"),
   );
@@ -180,13 +269,24 @@ export function loadConfig(): RegistryConfig {
     queryApiSourceId,
     publicHttpBase: publicHttpBase.replace(/\/$/, ""),
     publicWsBase: publicWsBase.replace(/\/$/, ""),
-    scylla: { contactPoints, localDataCenter, keyspace, replicationFactor },
+    scylla: {
+      contactPoints,
+      localDataCenter,
+      keyspace,
+      replicationFactor,
+      port: scyllaPort,
+      username,
+      password,
+      tls,
+    },
     changePollMs,
     changeLogTtlSeconds,
     persistedSubscriptionTtlSeconds,
     heartbeatGcIntervalSeconds,
     maxSubscriptions,
     subscriptionIdleTtlSeconds,
+    subscriptionSyncMs,
+    readModelReconcileSeconds,
     validateRegistrations,
     registrationBlockCrossOriginWrites,
     registrationAllowedOrigins,
@@ -210,6 +310,8 @@ export function loadConfig(): RegistryConfig {
     heartbeatGcIntervalSeconds,
     maxSubscriptions,
     subscriptionIdleTtlSeconds,
+    subscriptionSyncMs,
+    readModelReconcileSeconds,
     validateRegistrations,
     registrationBlockCrossOriginWrites,
     registrationAllowedOrigins,

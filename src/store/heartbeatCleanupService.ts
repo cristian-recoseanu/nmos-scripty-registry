@@ -5,7 +5,7 @@
  * cleaning up nodes that haven't sent heartbeats within the configured interval,
  * along with all their associated resources.
  */
-import { taiFromDate } from "../tai.js";
+import { compareTai, taiFromDate } from "../tai.js";
 import type { RegistryPort } from "./registryPort.js";
 import type { RegistryConfig } from "../config.js";
 import logger from "../logger.js";
@@ -18,7 +18,8 @@ export class HeartbeatCleanupService {
   private readonly store: RegistryPort;
   private readonly config: RegistryConfig;
   private readonly intervalMs: number;
-  private readonly pollMs = 1000;
+  /** Time between cleanup runs: half the GC interval (at least 1 s), jittered per run. */
+  private readonly pollMs: number;
   private timeoutId: ReturnType<typeof setTimeout> | null = null;
   private isRunning = false;
 
@@ -29,6 +30,7 @@ export class HeartbeatCleanupService {
     this.store = store;
     this.config = config;
     this.intervalMs = config.heartbeatGcIntervalSeconds * 1000;
+    this.pollMs = Math.max(1000, Math.floor(this.intervalMs / 2));
   }
 
   /**
@@ -82,6 +84,14 @@ export class HeartbeatCleanupService {
 
       for (const node of staleNodes) {
         try {
+          // Another instance (or a late heartbeat) may have refreshed the node since the scan.
+          const health = await this.store.getHealth(node.id);
+          if (health && compareTai(health.updated_tai, cutoffTai) > 0) {
+            logger.debug("Node heartbeat arrived during cleanup; skipping", {
+              nodeId: node.id.toString(),
+            });
+            continue;
+          }
           const deletedTypes = await this.store.deleteResourcesByNode(node.id);
           logger.info(
             `Cleaned up node ${node.id} (last heartbeat: ${node.updated_tai}), deleted: ${deletedTypes.join(", ")}`,
@@ -112,12 +122,36 @@ export class HeartbeatCleanupService {
       return;
     }
 
-    this.timeoutId = setTimeout(() => {
-      if (this.isRunning) {
-        void this.runCleanup().then(() => {
-          this.scheduleNextRun();
-        });
-      }
-    }, this.pollMs);
+    this.timeoutId = setTimeout(
+      () => {
+        if (this.isRunning) {
+          void this.runCleanup().then(() => {
+            this.scheduleNextRun();
+          });
+        }
+      },
+      this.pollMs * (0.8 + Math.random() * 0.4),
+    );
   }
+}
+
+/**
+ * Gives every registered Node a health record.
+ *
+ * Garbage collection only scans health records. Nodes registered by an older version have none, so
+ * without this they would never expire. Their baseline is the time of this call.
+ * Returns the number of records created.
+ */
+export async function backfillNodeHealth(store: RegistryPort): Promise<number> {
+  let created = 0;
+  for (const node of await store.listResources("nodes")) {
+    if (!(await store.getHealth(node.id))) {
+      await store.upsertHealth(node.id, "{}");
+      created++;
+    }
+  }
+  if (created > 0) {
+    logger.info("Created missing node health records", { created });
+  }
+  return created;
 }
