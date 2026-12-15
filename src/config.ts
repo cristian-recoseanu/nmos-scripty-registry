@@ -49,6 +49,12 @@ export type RegistryConfig = {
    */
   subscriptionIdleTtlSeconds?: number;
   /**
+   * Validate registered resources against the AMWA IS-04 JSON schemas for the API version they are
+   * registered under (400 on failure). Default true; set false to accept non-conformant Nodes.
+   * API versions without vendored schemas are never validated.
+   */
+  validateRegistrations?: boolean;
+  /**
    * When true, mutating Registration API requests carrying an `Origin` header (i.e. made by a
    * browser on behalf of a web page) are refused with 403 unless the origin is the registry itself
    * or is listed in `registrationAllowedOrigins`. Requests without `Origin` (Nodes) are always
@@ -152,6 +158,9 @@ export function loadConfig(): RegistryConfig {
   const subscriptionIdleTtlSeconds = Number(
     envOptional("SUBSCRIPTION_IDLE_TTL_SECONDS", "60"),
   );
+  const validateRegistrations =
+    envOptional("VALIDATE_REGISTRATIONS", "true").trim().toLowerCase() !==
+    "false";
   const registrationBlockCrossOriginWrites =
     envOptional("REGISTRATION_BLOCK_CROSS_ORIGIN_WRITES", "false")
       .trim()
@@ -178,6 +187,7 @@ export function loadConfig(): RegistryConfig {
     heartbeatGcIntervalSeconds,
     maxSubscriptions,
     subscriptionIdleTtlSeconds,
+    validateRegistrations,
     registrationBlockCrossOriginWrites,
     registrationAllowedOrigins,
   };
@@ -200,6 +210,7 @@ export function loadConfig(): RegistryConfig {
     heartbeatGcIntervalSeconds,
     maxSubscriptions,
     subscriptionIdleTtlSeconds,
+    validateRegistrations,
     registrationBlockCrossOriginWrites,
     registrationAllowedOrigins,
   });

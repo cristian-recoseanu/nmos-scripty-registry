@@ -8,6 +8,7 @@ import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
 import cassandra from "cassandra-driver";
 import { sendError } from "../errors.js";
 import type { RegistryPort, ResourcePlural } from "../store/registryPort.js";
+import type { ResourceValidator } from "../schemas/resourceValidator.js";
 import { taiFromDate } from "../tai.js";
 import logger from "../logger.js";
 
@@ -82,8 +83,10 @@ class MutationLock {
 export const registrationRoutes: FastifyPluginAsync<{
   store: RegistryPort;
   apiPathVersion: string;
+  /** Schema validator, or null to accept any payload with the required basic fields. */
+  validator?: ResourceValidator | null;
 }> = async (app, opts) => {
-  const { store, apiPathVersion: version } = opts;
+  const { store, apiPathVersion: version, validator } = opts;
   const mutationLock = new MutationLock();
 
   const deviceChildTypes: ResourcePlural[] = [
@@ -171,6 +174,18 @@ export const registrationRoutes: FastifyPluginAsync<{
         id = cassandra.types.Uuid.fromString(idRaw);
       } catch {
         return sendError(reply, 400, "Invalid UUID in data.id", null);
+      }
+
+      if (validator) {
+        const result = validator.validate(version, plural, body.data);
+        if (!result.ok) {
+          return sendError(
+            reply,
+            400,
+            `Resource data does not conform to the IS-04 ${version} ${body.type} schema`,
+            result.errors.join("; "),
+          );
+        }
       }
 
       const existing = await store.getResource(plural, id);
