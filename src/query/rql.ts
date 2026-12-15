@@ -5,11 +5,15 @@
  *   - Logical:    and(), or(), not()
  *   - Relational: eq(), ne(), gt(), ge(), lt(), le()
  *   - Functions:  in(), out()
+ *   - Extension:  like(attribute,pattern), a case-insensitive wildcard match (see glob.ts), for
+ *                 finding a string within a value: like(label,*cam*). The spec leaves the choice
+ *                 of operators beyond its suggested set to the implementation.
  * A top-level comma-separated list is treated as an implicit and().
  * sort(), limit(), select() and any other operator are rejected with RqlUnsupportedError (501),
  * as paging is controlled by paging.* parameters. Malformed or over-complex queries raise
  * RqlSyntaxError (400).
  */
+import { compileGlob } from "./glob.js";
 import { resolvePath } from "./resourceQuery.js";
 
 /** Malformed RQL or a query exceeding complexity limits; maps to HTTP 400. */
@@ -307,6 +311,18 @@ function compile(call: Call): RqlPredicate {
       const inn: RqlPredicate = (o) =>
         resolvePath(o, path).some((l) => vals.some((v) => scalarEquals(l, v)));
       return call.name === "in" ? inn : (o) => !inn(o);
+    }
+    case "like": {
+      const path = pathArg(call);
+      const matches = compileGlob(valueArg(call).raw);
+      return (o) =>
+        resolvePath(o, path).some(
+          (l) =>
+            (typeof l === "string" ||
+              typeof l === "number" ||
+              typeof l === "boolean") &&
+            matches(String(l)),
+        );
     }
     default:
       throw new RqlUnsupportedError(`RQL operator not supported: ${call.name}`);

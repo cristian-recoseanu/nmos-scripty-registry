@@ -32,7 +32,11 @@ const QUERY_RE = new RegExp(
 );
 const PAGE_SIZES = [10, 25, 50, 100, 250];
 
-const RQL_COMMON = ["eq(label,my-label)", "not(eq(description,x))"];
+const RQL_COMMON = [
+  "eq(label,my-label)",
+  "like(label,*cam*)",
+  "not(eq(description,x))",
+];
 const RQL_TRANSPORT =
   "or(eq(transport,urn:x-nmos:transport:rtp),eq(transport,urn:x-nmos:transport:rtp.mcast))";
 const RQL_FORMAT =
@@ -176,6 +180,44 @@ function renderResource(r: HtmlRequest, ver: string, col: string): string {
   });
 }
 
+/**
+ * The text of a label search made with the search box, or "" for any other query. The box writes
+ * `like(label,*TEXT*)` with `\`, `*` and `?` in TEXT backslash-escaped; a hand-written pattern with
+ * wildcards of its own is left to the RQL box.
+ */
+export function searchTerm(rql: string): string {
+  const m = /^like\(label,\*(.*)\*\)$/s.exec(rql);
+  if (!m) return "";
+  let text: string;
+  try {
+    text = decodeURIComponent(m[1]);
+  } catch {
+    return "";
+  }
+  if (/(^|[^\\])(\\\\)*[*?]/.test(text)) return "";
+  return text.replace(/\\([\\*?])/g, "$1");
+}
+
+/**
+ * "Search label" box: finds resources whose label contains the text. It writes the RQL for the
+ * user (the script does this on submit, so the form stays hidden without JavaScript) and replaces
+ * any RQL already in the URL, keeping every other parameter except the paging cursor.
+ */
+function searchForm(r: HtmlRequest): string {
+  const carried = Object.entries(r.query)
+    .filter(
+      ([k]) =>
+        k !== "query.rql" && k !== "paging.since" && k !== "paging.until",
+    )
+    .flatMap(([k, v]) =>
+      Array.isArray(v) ? v.map((x) => [k, x]) : [[k, v ?? ""]],
+    )
+    .map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`)
+    .join("");
+  const term = searchTerm(str(r.query["query.rql"]));
+  return `<form id="sform" class="search" method="get" action="${esc(r.path)}" hidden><label>Search label <input type="search" name="q" value="${esc(term)}" placeholder="text within the label" autocomplete="off"></label><input type="hidden" name="query.rql" disabled>${carried}<button type="submit" class="primary">Search</button></form>`;
+}
+
 /** Page sizes to offer: the usual ones plus whatever is in effect right now. */
 function pageSizes(r: HtmlRequest): { sizes: number[]; current: number } {
   const fromUrl = str(r.query["paging.limit"]);
@@ -285,7 +327,7 @@ function queryForm(r: HtmlRequest, ver: string, col: string): string {
 <div><label for="dg">query.downgrade</label><select id="dg" name="query.downgrade">${downgradeOptions(ver, str(q["query.downgrade"]))}</select></div>
 </div>
 <fieldset><legend>Basic query (attribute = value, all must match; dotted paths allowed)</legend><div id="filters">${filters.map(([k, v]) => filterRow(k, v)).join("")}</div><button type="button" id="addfilter">+ Add filter</button><template id="ftpl">${filterRow("", "")}</template></fieldset>
-<fieldset><legend>RQL</legend><input id="rql" class="mono" name="query.rql" value="${esc(str(q["query.rql"]))}" placeholder="and(eq(format,urn:x-nmos:format:video),in(tags.location,(Salford,London)))"><div class="hint">Supported: and, or, not, eq, ne, gt, ge, lt, le, in, out. Examples (click to use):</div><div class="chips">${chips}</div></fieldset>
+<fieldset><legend>RQL</legend><input id="rql" class="mono" name="query.rql" value="${esc(str(q["query.rql"]))}" placeholder="and(eq(format,urn:x-nmos:format:video),in(tags.location,(Salford,London)))"><div class="hint">Supported: and, or, not, eq, ne, gt, ge, lt, le, in, out, and like (case-insensitive text match: <code>*</code> any characters, <code>?</code> one character). Examples (click to use):</div><div class="chips">${chips}</div></fieldset>
 ${ancestry}
 <div class="pager"><button class="primary" type="submit">Run query</button><a class="btn" href="${esc(r.path)}">Reset</a></div>
 </form></details>`;
@@ -313,7 +355,7 @@ function renderCollection(
     title: `${col} · Query API ${ver}`,
     crumbs: crumbsFor(r.path),
     nonce: r.nonce,
-    body: `<h1>${esc(col)}</h1><p class="sub">${items.length} resource${items.length === 1 ? "" : "s"} in this page · Query API ${esc(ver)}</p>${queryForm(r, ver, col)}${pager}${empty}${rawControls()}<div id="tree">${cards}</div>${rawBlock(r.body)}${items.length > 5 ? pager : ""}`,
+    body: `<h1>${esc(col)}</h1><p class="sub">${items.length} resource${items.length === 1 ? "" : "s"} in this page · Query API ${esc(ver)}</p>${searchForm(r)}${queryForm(r, ver, col)}${pager}${empty}${rawControls()}<div id="tree">${cards}</div>${rawBlock(r.body)}${items.length > 5 ? pager : ""}`,
   });
 }
 

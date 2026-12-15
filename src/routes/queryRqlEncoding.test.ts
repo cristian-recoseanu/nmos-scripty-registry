@@ -53,6 +53,7 @@ async function make() {
   await add("nodes", { id: randomUUID(), label: "other" });
   await add("nodes", { id: randomUUID(), label: "a,b" });
   await add("nodes", { id: randomUUID(), label: "a b" });
+  await add("nodes", { id: randomUUID(), label: "Camera One" });
   await add("nodes", { id: randomUUID(), label: "x", description: "x" });
   await add("senders", {
     id: randomUUID(),
@@ -134,7 +135,14 @@ describe("query.rql percent-encoding", () => {
         // not(eq(description,x)) leaves everything but the node described "x"
         expect(
           (await labels("nodes", enc("not(eq(description,x))"))).labels,
-        ).toEqual(["a b", "a,b", "my-label", "other"]);
+        ).toEqual(["Camera One", "a b", "a,b", "my-label", "other"]);
+        // like(): contains, case-insensitive, and ? for exactly one character
+        expect(
+          (await labels("nodes", enc("like(label,*cam*)"))).labels,
+        ).toEqual(["Camera One"]);
+        expect(
+          (await labels("nodes", enc("like(label,*A?B*)"))).labels,
+        ).toEqual(["a b", "a,b"]);
         await app.close();
       });
 

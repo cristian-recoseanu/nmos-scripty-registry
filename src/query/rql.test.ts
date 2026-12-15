@@ -153,3 +153,96 @@ describe("resolveRqlUrlParam", () => {
     }
   });
 });
+
+describe("like()", () => {
+  const nodes = [
+    {
+      label: "Studio Camera 1",
+      hostname: "cam-01.local",
+      tags: { site: ["Salford", "London"] },
+      n: 12,
+    },
+    {
+      label: "Microphone",
+      hostname: "mic-01.local",
+      tags: { site: ["Leeds"] },
+      n: 7,
+    },
+    {
+      label: "camera (spare)",
+      description: "",
+      tags: {},
+      services: [{ type: "urn:x:tally" }, { type: "urn:x:cam" }],
+    },
+    { label: null, hostname: undefined },
+  ] as Record<string, unknown>[];
+  const find = (q: string) =>
+    nodes
+      .filter(compileRql(q))
+      .map((n) => n.label)
+      .filter((l) => l !== null);
+
+  it("finds a string within a value, ignoring case", () => {
+    expect(find("like(label,*cam*)")).toEqual([
+      "Studio Camera 1",
+      "camera (spare)",
+    ]);
+    expect(find("like(label,*CAM*)")).toEqual([
+      "Studio Camera 1",
+      "camera (spare)",
+    ]);
+  });
+
+  it("supports prefix, suffix, single-character and whole-value patterns", () => {
+    expect(find("like(label,studio*)")).toEqual(["Studio Camera 1"]);
+    expect(find("like(label,*1)")).toEqual(["Studio Camera 1"]);
+    expect(find("like(label,microphon?)")).toEqual(["Microphone"]);
+    expect(find("like(label,microphone)")).toEqual(["Microphone"]);
+    expect(find("like(label,micro)")).toEqual([]);
+  });
+
+  it("reaches into objects and arrays, like the other operators", () => {
+    expect(find("like(tags.site,*ondon)")).toEqual(["Studio Camera 1"]);
+    expect(find("like(services.type,*:cam)")).toEqual(["camera (spare)"]);
+  });
+
+  it("matches numbers and booleans by their text, never objects, null or missing values", () => {
+    expect(find("like(n,1*)")).toEqual(["Studio Camera 1"]);
+    expect(nodes.filter(compileRql("like(tags,*)")).length).toBe(0);
+    expect(nodes.filter(compileRql("like(label,*)")).length).toBe(3);
+    expect(nodes.filter(compileRql("like(missing,*)")).length).toBe(0);
+  });
+
+  it("combines with the other operators", () => {
+    expect(find("and(like(label,*cam*),like(hostname,*01*))")).toEqual([
+      "Studio Camera 1",
+    ]);
+    expect(find("or(like(label,micro*),like(label,*spare*))")).toEqual([
+      "Microphone",
+      "camera (spare)",
+    ]);
+    expect(find("not(like(label,*cam*))")).toEqual(["Microphone"]);
+  });
+
+  it("takes percent-encoded text, and a backslash for a literal wildcard", () => {
+    expect(find("like(label,*%28spare%29*)")).toEqual(["camera (spare)"]);
+    const star = [{ label: "50% off*" }, { label: "50% off!" }] as Record<
+      string,
+      unknown
+    >[];
+    expect(star.filter(compileRql("like(label,*off%5C*)")).length).toBe(1);
+    expect(star.filter(compileRql("like(label,*off*)")).length).toBe(2);
+    expect(star.filter(compileRql("like(label,50%25*)")).length).toBe(2);
+  });
+
+  it("requires an attribute and one value", () => {
+    for (const bad of [
+      "like(label)",
+      "like(label,a,b)",
+      "like()",
+      "like(label,eq(a,b))",
+    ]) {
+      expect(() => compileRql(bad), bad).toThrow(RqlSyntaxError);
+    }
+  });
+});

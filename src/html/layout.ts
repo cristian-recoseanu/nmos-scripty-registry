@@ -40,6 +40,7 @@ pre.raw{background:var(--card);border:1px solid var(--bd);border-radius:6px;padd
 .err{border:1px solid #d92d20;border-radius:8px;padding:10px 14px;background:rgba(217,45,32,.08)}
 .hint{font-size:12px;color:var(--mut)}
 form.psz{display:inline-flex;align-items:center;margin:0}form.psz label{display:inline-flex;gap:6px;align-items:center;font-size:13px;color:var(--fg)}form.psz select{width:auto}
+form.search{display:flex;gap:8px;align-items:center;margin:10px 0}form.search[hidden]{display:none}form.search label{display:flex;gap:8px;align-items:center;flex:1;max-width:520px;font-size:13px;color:var(--fg)}form.search input[type=search]{flex:1}
 .grp{margin:10px 0}.grp h3{font-size:14px;margin:0}.chips2{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
 `;
 
@@ -81,6 +82,22 @@ const JS = `
       sp.set('paging.limit',sv);
       location.replace(location.pathname+'?'+sp.toString());
     }
+  }
+  // Label search: turns the text into like(label,*text*). \\, * and ? in the text are escaped so they
+  // match themselves, and parentheses are percent-encoded so they cannot end the value early.
+  var sf=document.getElementById('sform');
+  if(sf){
+    sf.hidden=false;
+    sf.addEventListener('submit',function(){
+      var q=sf.querySelector('input[name=q]'),r=sf.querySelector('input[name="query.rql"]');
+      var t=q.value.trim();
+      if(t===''){r.disabled=true;}
+      else{
+        var e=encodeURIComponent(t.replace(/[\\\\*?]/g,'\\\\$&')).replace(/[()]/g,function(c){return c==='('?'%28':'%29';});
+        r.value='like(label,*'+e+'*)';r.disabled=false;
+      }
+      q.disabled=true;
+    });
   }
   var tg=document.getElementById('toggleraw');
   if(tg)tg.addEventListener('click',function(){
