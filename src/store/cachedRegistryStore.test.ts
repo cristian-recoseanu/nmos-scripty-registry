@@ -224,7 +224,7 @@ describe("CachedRegistryStore", () => {
     expect(await cache.getHealth(node)).toBeNull();
     expect(await cache.listChildren("nodes", node.toString())).toEqual([]);
     expect(await cache.listResources("devices")).toHaveLength(1000);
-  });
+  }, 30_000); // 3,000 rows of setup; coverage instrumentation makes this several times slower
 
   it("produces one change event per cascaded resource (subscribers still hear every delete)", async () => {
     const { inner, cache } = await setup();

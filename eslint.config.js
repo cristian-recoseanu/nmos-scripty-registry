@@ -7,7 +7,7 @@ import globals from "globals";
 export default [
   // 1. Global ignores (must be in its own object)
   {
-    ignores: ["dist/", "node_modules/", "bin/"],
+    ignores: ["dist/", "node_modules/", "bin/", "coverage/"],
   },
 
   // 2. The TypeScript-only configuration block

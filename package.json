@@ -9,6 +9,8 @@
     "dev": "node --import tsx src/server.ts",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "test:ha": "ha-test/run.sh",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix"
   },
@@ -32,6 +34,7 @@
     "@types/ws": "^8.18.2",
     "@typescript-eslint/eslint-plugin": "^8.75.0",
     "@typescript-eslint/parser": "^8.75.0",
+    "@vitest/coverage-v8": "^5.1.2",
     "eslint": "^10.17.0",
     "eslint-config-prettier": "^10.2.0",
     "eslint-plugin-prettier": "^5.5.7",

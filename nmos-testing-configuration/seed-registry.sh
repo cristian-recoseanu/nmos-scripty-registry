@@ -6,6 +6,9 @@
 # garbage-collected before test_25 (ancestry) runs and it reports "No Sources found in registry".
 # A heartbeated seed keeps at least one Source present for the duration of the run.
 #
+# It also creates a persistent Query API subscription per API version: the suite's
+# GET/OPTIONS /subscriptions/{subscriptionId} tests (auto_query_18/19) can only run if one exists.
+#
 # Usage: seed-registry.sh <registry-host-ip> [port] [api-version]
 set -euo pipefail
 
@@ -52,6 +55,14 @@ post sender '{"id":"'$SENDER'","version":"'$V'","label":"Seed Sender","descripti
 post receiver '{"id":"'$RECEIVER'","version":"'$V'","label":"Seed Receiver","description":"CI seed receiver","tags":{},
   "format":"urn:x-nmos:format:video","caps":{"media_types":["video/raw"]},"device_id":"'$DEVICE'",
   "transport":"urn:x-nmos:transport:rtp","interface_bindings":[],"subscription":{"sender_id":null,"active":false}}'
+
+# Subscriptions are scoped to the API version they were created under, so make one per version the
+# registry serves. A version it does not serve is skipped.
+for v in v1.2 v1.3; do
+  curl -sS -o /dev/null -w "POST subscription ($v) -> %{http_code}\n" -X POST \
+    "http://${HOST}:${PORT}/x-nmos/query/${v}/subscriptions" -H 'Content-Type: application/json' \
+    -d '{"max_update_rate_ms":100,"persist":true,"resource_path":"/nodes","params":{}}' || true
+done
 
 echo "Seeded; sending heartbeats for node ${NODE}"
 while true; do
