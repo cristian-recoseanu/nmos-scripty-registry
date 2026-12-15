@@ -1558,6 +1558,44 @@ describe("IS-04-02", () => {
     await app.close();
   });
 
+  it("basic queries: dotted paths, arrays, and duplicate parameters", async () => {
+    const config = testConfig();
+    const store = new InMemoryRegistryStore();
+    const subs = new SubscriptionManager(config, store);
+    const app = await createApp({ config, store, subs, logger: false });
+
+    await registerNode(
+      app,
+      makeNode({
+        label: "bq",
+        services: [{ href: "http://x/", type: "urn:x-test:service:a" }],
+      }),
+    );
+    await registerNode(app, makeNode({ label: "bq2" }));
+
+    const hit = await app.inject({
+      method: "GET",
+      url: "/x-nmos/query/v1.3/nodes?services.type=urn:x-test:service:a",
+    });
+    expect(hit.statusCode).toBe(200);
+    expect(hit.json()).toHaveLength(1);
+
+    const miss = await app.inject({
+      method: "GET",
+      url: "/x-nmos/query/v1.3/nodes?no.such.attr=x",
+    });
+    expect(miss.statusCode).toBe(200);
+    expect(miss.json()).toHaveLength(0);
+
+    const dup = await app.inject({
+      method: "GET",
+      url: "/x-nmos/query/v1.3/nodes?label=bq&label=bq2",
+    });
+    expect(dup.statusCode).toBe(400);
+
+    await app.close();
+  });
+
   // -------------------------------------------------------------------------
   // test_23_1 – Query API WebSockets implement basic query parameters
   // Verifies that a subscription with a description filter only receives
@@ -1691,8 +1729,10 @@ describe("IS-04-02", () => {
       method: "GET",
       url: `/x-nmos/query/v1.3/nodes?query.rql=eq(description,${desc})`,
     });
-    // Registry may return 200 (with results) or 501 (not implemented)
-    expect([200, 501]).toContain(res.statusCode);
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as Array<{ description: string }>;
+    expect(body).toHaveLength(1);
+    expect(body[0].description).toBe(desc);
 
     await app.close();
   });
@@ -1712,15 +1752,14 @@ describe("IS-04-02", () => {
     const subs = new SubscriptionManager(config, store);
     const app = await createApp({ config, store, subs, logger: false });
 
-    // HTTP GET with query.rql must return 501 (not implemented)
+    // HTTP GET with query.rql is supported
     const httpRql = await app.inject({
       method: "GET",
       url: "/x-nmos/query/v1.3/nodes?query.rql=eq(description,foo)",
     });
-    expect(httpRql.statusCode).toBe(501);
+    expect(httpRql.statusCode).toBe(200);
 
-    // POST /subscriptions with query.rql param — the server should either
-    // accept it (201) or reject it (400/501). It must not 500.
+    // POST /subscriptions with a valid query.rql param is accepted
     const subRes = await app.inject({
       method: "POST",
       url: "/x-nmos/query/v1.3/subscriptions",
@@ -1730,7 +1769,14 @@ describe("IS-04-02", () => {
         persist: false,
       },
     });
-    expect([201, 400, 501]).toContain(subRes.statusCode);
+    expect(subRes.statusCode).toBe(201);
+
+    const badSub = await app.inject({
+      method: "POST",
+      url: "/x-nmos/query/v1.3/subscriptions",
+      payload: { resource_path: "/nodes", params: { "query.rql": "eq(a," } },
+    });
+    expect(badSub.statusCode).toBe(400);
 
     await app.close();
   });
@@ -1755,6 +1801,82 @@ describe("IS-04-02", () => {
     if (res.statusCode === 200) {
       expect((res.json() as unknown[]).length).toBe(0);
     }
+
+    await app.close();
+  });
+
+  it("ancestry queries: children, parents, generations, validation", async () => {
+    const config = testConfig();
+    const store = new InMemoryRegistryStore();
+    const subs = new SubscriptionManager(config, store);
+    const app = await createApp({ config, store, subs, logger: false });
+
+    const { device, source: root } = await registerFullChain(app, "anc");
+    const mk = () => cassandra.types.Uuid.random().toString();
+    const childId = mk();
+    const grandId = mk();
+    await registerResource(app, "source", {
+      id: childId,
+      label: "c",
+      device_id: device.id,
+      parents: [root.id],
+    });
+    await registerResource(app, "source", {
+      id: grandId,
+      label: "g",
+      device_id: device.id,
+      parents: [childId],
+    });
+    const get = (qs: string) =>
+      app.inject({
+        method: "GET",
+        url: `/x-nmos/query/v1.3/sources?${qs}`,
+      });
+    const idsOf = (r: { json: () => unknown }) =>
+      (r.json() as Array<{ id: string }>).map((x) => x.id).sort();
+
+    const kids = await get(
+      `query.ancestry_id=${root.id}&query.ancestry_type=children`,
+    );
+    expect(kids.statusCode).toBe(200);
+    expect(kids.headers["x-ancestry-generations"]).toBeDefined();
+    expect(idsOf(kids)).toEqual([childId, grandId].sort());
+
+    const one = await get(
+      `query.ancestry_id=${root.id}&query.ancestry_type=children&query.ancestry_generations=1`,
+    );
+    expect(one.headers["x-ancestry-generations"]).toBe("1");
+    expect(idsOf(one)).toEqual([childId]);
+
+    const up = await get(
+      `query.ancestry_id=${grandId}&query.ancestry_type=parents`,
+    );
+    expect(idsOf(up)).toEqual([childId, root.id].sort());
+
+    expect((await get(`query.ancestry_id=${root.id}`)).statusCode).toBe(400);
+    expect(
+      (await get(`query.ancestry_id=${root.id}&query.ancestry_type=x`))
+        .statusCode,
+    ).toBe(400);
+
+    const nodes = await app.inject({
+      method: "GET",
+      url: `/x-nmos/query/v1.3/nodes?query.ancestry_id=${root.id}&query.ancestry_type=children`,
+    });
+    expect(nodes.statusCode).toBe(501);
+
+    const sub = await app.inject({
+      method: "POST",
+      url: "/x-nmos/query/v1.3/subscriptions",
+      payload: {
+        resource_path: "/sources",
+        params: {
+          "query.ancestry_id": root.id,
+          "query.ancestry_type": "children",
+        },
+      },
+    });
+    expect(sub.statusCode).toBe(501);
 
     await app.close();
   });

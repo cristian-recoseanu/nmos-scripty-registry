@@ -72,7 +72,16 @@ jobs:
         echo "UserConfig.py:"
         cat nmos-testing/nmostesting/UserConfig.py
 
-    - name: Run IS-04-02 test suite
+    - name: Seed registry
+      run: |
+        # Keep a heartbeated Node/Device/Sources/Flow/Sender/Receiver in the registry so tests that need
+        # existing resources (e.g. test_25 ancestry) have something to query.
+        nmos-testing-configuration/seed-registry.sh $LocalIP 8080 v1.3 > seed.log 2>&1 &
+        echo $! > seed_pid.txt
+        sleep 5
+        cat seed.log
+
+    - name: Run IS-04-02 test suite (v1.3)
       working-directory: nmos-testing
       run: |
         echo "Using IP: $LocalIP"
@@ -81,26 +90,30 @@ jobs:
           --host $LocalIP $LocalIP \
           --port 8080 8080 \
           --version v1.3 v1.3 \
-          --output ../test_results/is_04_02_results.json || true
+          --output ../test_results/is_04_02_v1.3_results.json || true
 
-    - name: Check IS-04-02 test results
+    - name: Check IS-04-02 (v1.3) test results
+      run: nmos-testing-configuration/check-results.sh test_results/is_04_02_v1.3_results.json
+
+    - name: Run IS-04-02 test suite (v1.2)
+      if: always()
+      working-directory: nmos-testing
       run: |
-        RESULTS_FILE="test_results/is_04_02_results.json"
+        sudo ../venv/bin/python nmos-test.py suite IS-04-02 \
+          --host $LocalIP $LocalIP \
+          --port 8080 8080 \
+          --version v1.2 v1.2 \
+          --output ../test_results/is_04_02_v1.2_results.json || true
 
-        if [ ! -f "$RESULTS_FILE" ]; then
-          echo "ERROR: Results file $RESULTS_FILE not found"
-          exit 1
-        fi
+    - name: Check IS-04-02 (v1.2) test results
+      if: always()
+      run: nmos-testing-configuration/check-results.sh test_results/is_04_02_v1.2_results.json
 
-        # Extract failed tests
-        FAILED=$(jq -r '.results[] | select(.state=="Fail") | "\(.name): \(.state), detail: \(.detail // "")"' "$RESULTS_FILE")
-
-        if [ -n "$FAILED" ]; then
-          echo "❌ Test Failures:"
-          echo "$FAILED"
-          exit 1
-        else
-          echo "✅ All tests passed"
+    - name: Stop seeding
+      if: always()
+      run: |
+        if [ -f seed_pid.txt ]; then
+          kill $(cat seed_pid.txt) || true
         fi
 
     - name: Stop registry app

@@ -20,7 +20,7 @@ const RESERVED = new Set([
 
 /**
  * Checks for unsupported query parameters in the request.
- * Returns a list of unsupported parameter names (e.g., RQL, ancestry queries).
+ * Returns a list of unsupported parameter names (currently ancestry queries).
  */
 export function assertSupportedQueryParams(
   q: Record<string, string | undefined>,
@@ -28,7 +28,6 @@ export function assertSupportedQueryParams(
   unsupported: string[];
 } {
   const unsupported: string[] = [];
-  if (q["query.rql"] !== undefined) unsupported.push("query.rql");
   if (q["query.ancestry_id"] !== undefined)
     unsupported.push("query.ancestry_*");
   if (q["query.ancestry_type"] !== undefined)
@@ -58,25 +57,72 @@ export function parseResourceObject(json: string): Record<string, unknown> {
 }
 
 /**
- * Tests if a resource object matches the provided attribute filters.
- * Supports direct value comparison and JSON string comparison for nested objects.
+ * Resolves a dotted attribute path against a resource, returning every leaf value reached.
+ * Arrays are traversed transparently, so `services.type` yields the `type` of each service
+ * and `tags.studio` yields the entries of the `studio` tag array.
+ * Object keys may themselves contain dots (e.g. tag keys such as `urn:x-nmos:tag:grouphint/v1.0`),
+ * so every way of splitting the path into keys is tried.
+ */
+export function resolvePath(value: unknown, path: string): unknown[] {
+  const out: unknown[] = [];
+  const walk = (cur: unknown, parts: string[]): void => {
+    if (Array.isArray(cur)) {
+      for (const el of cur) walk(el, parts);
+      return;
+    }
+    if (parts.length === 0) {
+      out.push(cur);
+      return;
+    }
+    if (typeof cur !== "object" || cur === null) return;
+    const rec = cur as Record<string, unknown>;
+    for (let i = 1; i <= parts.length; i++) {
+      const key = parts.slice(0, i).join(".");
+      if (Object.prototype.hasOwnProperty.call(rec, key)) {
+        walk(rec[key], parts.slice(i));
+      }
+    }
+  };
+  walk(value, path.split("."));
+  return out;
+}
+
+function leafEquals(leaf: unknown, expected: string): boolean {
+  if (leaf === undefined || leaf === null) return false;
+  if (typeof leaf === "object") {
+    try {
+      return JSON.stringify(leaf) === expected;
+    } catch {
+      return false;
+    }
+  }
+  return String(leaf) === expected;
+}
+
+/**
+ * Tests if a resource object matches the provided basic-query filters (all must match).
+ * Keys may be dotted paths into nested objects and arrays; a filter matches when any
+ * value reached by the path equals the requested value. Unknown paths never match.
  */
 export function matchesFilters(
   obj: Record<string, unknown>,
   filters: Record<string, string>,
 ): boolean {
   for (const [k, v] of Object.entries(filters)) {
-    const cur = obj[k];
-    if (cur === undefined) return false;
-    if (typeof cur === "object" && cur !== null) {
-      try {
-        if (JSON.stringify(cur) !== v) return false;
-      } catch {
-        return false;
-      }
-    } else if (String(cur) !== v) return false;
+    if (!resolvePath(obj, k).some((leaf) => leafEquals(leaf, v))) return false;
   }
   return true;
+}
+
+/**
+ * Returns the names of query parameters supplied more than once.
+ * The spec leaves duplicate basic-query parameters undefined; we reject them with 400
+ * (RQL `or()`/`in()` expresses the intent unambiguously).
+ */
+export function findDuplicateParams(query: Record<string, unknown>): string[] {
+  return Object.entries(query)
+    .filter(([, v]) => Array.isArray(v))
+    .map(([k]) => k);
 }
 
 /**

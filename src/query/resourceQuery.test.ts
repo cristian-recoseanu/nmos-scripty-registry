@@ -8,6 +8,7 @@ import {
   applyPagingAndSort,
   assertSupportedQueryParams,
   extractAttributeFilters,
+  findDuplicateParams,
   matchesFilters,
   parsePaging,
   type ResourceRow,
@@ -17,11 +18,11 @@ describe("resourceQuery", () => {
   /**
    * Tests that unsupported query parameters (RQL, ancestry) are flagged.
    */
-  it("assertSupportedQueryParams flags RQL and ancestry", () => {
+  it("assertSupportedQueryParams flags ancestry only", () => {
     expect(assertSupportedQueryParams({}).unsupported).toEqual([]);
     expect(
       assertSupportedQueryParams({ "query.rql": "eq(a,b)" }).unsupported,
-    ).toContain("query.rql");
+    ).toEqual([]);
     expect(
       assertSupportedQueryParams({ "query.downgrade": "v1.2" }).unsupported,
     ).toEqual([]);
@@ -134,5 +135,52 @@ describe("resourceQuery", () => {
     expect(out.rows.map((r) => r.id)).toEqual(["3", "2"]);
     expect(out.actualSince).toBe("100:0");
     expect(out.actualUntil).toBe("300:0");
+  });
+});
+
+describe("basic queries: nested paths and arrays", () => {
+  const node = {
+    label: "n",
+    services: [
+      { type: "urn:a", href: "h1" },
+      { type: "urn:b", href: "h2" },
+    ],
+    tags: { studio: ["HQ1", "HQ2"], "urn:x:tag/v1.0": ["g"] },
+    subscription: { sender_id: "abc", active: true },
+  };
+
+  it("matches within objects", () => {
+    expect(matchesFilters(node, { "subscription.sender_id": "abc" })).toBe(
+      true,
+    );
+    expect(matchesFilters(node, { "subscription.active": "true" })).toBe(true);
+    expect(matchesFilters(node, { "subscription.sender_id": "x" })).toBe(false);
+  });
+
+  it("matches within arrays of objects", () => {
+    expect(matchesFilters(node, { "services.type": "urn:b" })).toBe(true);
+    expect(matchesFilters(node, { "services.type": "urn:c" })).toBe(false);
+  });
+
+  it("matches array membership", () => {
+    expect(matchesFilters(node, { "tags.studio": "HQ2" })).toBe(true);
+    expect(matchesFilters(node, { "tags.studio": "HQ3" })).toBe(false);
+  });
+
+  it("supports keys containing dots", () => {
+    expect(matchesFilters(node, { "tags.urn:x:tag/v1.0": "g" })).toBe(true);
+  });
+
+  it("unknown paths never match and all filters must hold", () => {
+    expect(matchesFilters(node, { nope: "x" })).toBe(false);
+    expect(matchesFilters(node, { "a.b.c": "x" })).toBe(false);
+    expect(matchesFilters(node, { label: "n", "tags.studio": "HQ3" })).toBe(
+      false,
+    );
+  });
+
+  it("findDuplicateParams reports repeated parameters", () => {
+    expect(findDuplicateParams({ a: "1", b: ["x", "y"] })).toEqual(["b"]);
+    expect(findDuplicateParams({ a: "1" })).toEqual([]);
   });
 });
