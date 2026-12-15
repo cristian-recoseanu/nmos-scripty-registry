@@ -111,7 +111,9 @@ export async function createApp(opts: CreateAppOptions) {
     return payload;
   });
 
-  registerHtmlViews(app);
+  registerHtmlViews(app, {
+    supportedApiVersions: config.supportedApiVersions,
+  });
   await app.register(xNmosBrowseRoutes, { config });
   winstonLogger.info("Registered x-nmos browse routes");
 
