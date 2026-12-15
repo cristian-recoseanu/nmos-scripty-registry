@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   compileRql,
   rawQueryParam,
+  resolveRqlUrlParam,
   RqlSyntaxError,
   RqlUnsupportedError,
 } from "./rql.js";
@@ -114,5 +115,41 @@ describe("rql", () => {
     );
     expect(rawQueryParam("/n?a=1", "query.rql")).toBeUndefined();
     expect(rawQueryParam("/n", "query.rql")).toBeUndefined();
+  });
+});
+
+describe("resolveRqlUrlParam", () => {
+  it("leaves valid raw text alone, including encoded characters that are value data", () => {
+    for (const raw of [
+      "eq(label,my-label)",
+      "eq(label,a%2Cb)", // an encoded comma inside a value stays data
+      "in(label,(a%29b,c))",
+      "and(eq(a,1),eq(b,2))",
+    ]) {
+      expect(resolveRqlUrlParam(raw)).toBe(raw);
+    }
+  });
+
+  it("decodes once when the whole expression was encoded", () => {
+    expect(resolveRqlUrlParam("eq%28label%2Cmy-label%29")).toBe(
+      "eq(label,my-label)",
+    );
+    expect(resolveRqlUrlParam("eq(label%2Cmy-label)")).toBe(
+      "eq(label,my-label)",
+    );
+    expect(resolveRqlUrlParam("and%28eq%28a%2C1%29%2Ceq%28b%2C2%29%29")).toBe(
+      "and(eq(a,1),eq(b,2))",
+    );
+  });
+
+  it("treats an unsupported operator as well-formed, in either form", () => {
+    expect(resolveRqlUrlParam("sort(label)")).toBe("sort(label)");
+    expect(resolveRqlUrlParam("sort%28label%29")).toBe("sort(label)");
+  });
+
+  it("returns the raw text when neither form is valid, so the error matches what was sent", () => {
+    for (const raw of ["eq(label", "eq%28label", "%E0%A4%A", "", "%28%29"]) {
+      expect(resolveRqlUrlParam(raw)).toBe(raw);
+    }
   });
 });

@@ -326,6 +326,39 @@ export function compileRql(query: string): RqlPredicate {
 }
 
 /**
+ * Chooses the text to compile for a raw `query.rql` URL value.
+ *
+ * Two conventions exist for percent-encoding in a URL carrying RQL, and clients use both:
+ *  - encode only what is *inside values* (`eq(label,a%2Cb)`: the comma is data), which is how the
+ *    spec's examples read and what `compileRql` expects of the raw text; and
+ *  - encode the whole expression, as every HTML form and most HTTP libraries do
+ *    (`eq%28label%2Cx%29`, or `eq(label%2Cx)` from `encodeURIComponent`).
+ *
+ * The raw text is tried first, so a query that parses today keeps its meaning. Only when it is not
+ * valid RQL is the once-decoded text tried, and used if that is valid. If neither is, the raw text
+ * is returned so the error reported describes what the client actually sent.
+ */
+export function resolveRqlUrlParam(raw: string): string {
+  const parses = (q: string) => {
+    try {
+      compileRql(q);
+      return true;
+    } catch (err) {
+      // An unsupported operator is still well-formed RQL: let the caller report it as such.
+      return !(err instanceof RqlSyntaxError);
+    }
+  };
+  if (parses(raw)) return raw;
+  let once: string;
+  try {
+    once = decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+  return once !== raw && parses(once) ? once : raw;
+}
+
+/**
  * Extracts the raw (still percent-encoded) value of a query-string parameter from a request URL,
  * so that encoded commas/parentheses inside RQL values are not mistaken for syntax.
  * Returns undefined if the parameter is absent. A `+` is treated as a space.

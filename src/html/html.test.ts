@@ -503,3 +503,33 @@ describe("page size control", () => {
     });
   });
 });
+
+describe("RQL examples on collection pages", () => {
+  it("offers examples that use attributes the collection has", async () => {
+    const app = await makeApp();
+    const page = async (c: string) =>
+      (
+        await app.inject({
+          method: "GET",
+          url: `/x-nmos/query/v1.3/${c}`,
+          headers: { accept: BROWSER_ACCEPT },
+        })
+      ).body;
+    expect(await page("nodes")).toContain("in(hostname,(host-a,host-b))");
+    expect(await page("nodes")).not.toContain("urn:x-nmos:transport");
+    expect(await page("senders")).toContain("urn:x-nmos:transport:rtp.mcast");
+    expect(await page("sources")).toContain("urn:x-nmos:format:video");
+    expect(await page("devices")).toContain("urn:x-nmos:device:generic");
+    for (const c of [
+      "nodes",
+      "devices",
+      "sources",
+      "flows",
+      "senders",
+      "receivers",
+    ]) {
+      expect(await page(c)).toContain("eq(label,my-label)");
+    }
+    await app.close();
+  });
+});

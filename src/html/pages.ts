@@ -32,12 +32,32 @@ const QUERY_RE = new RegExp(
 );
 const PAGE_SIZES = [10, 25, 50, 100, 250];
 
-const RQL_EXAMPLES = [
-  "eq(label,my-label)",
-  "and(eq(format,urn:x-nmos:format:video),in(tags.location,(Salford,London)))",
-  "or(eq(transport,urn:x-nmos:transport:rtp),eq(transport,urn:x-nmos:transport:rtp.mcast))",
-  "not(eq(description,x))",
-];
+const RQL_COMMON = ["eq(label,my-label)", "not(eq(description,x))"];
+const RQL_TRANSPORT =
+  "or(eq(transport,urn:x-nmos:transport:rtp),eq(transport,urn:x-nmos:transport:rtp.mcast))";
+const RQL_FORMAT =
+  "and(eq(format,urn:x-nmos:format:video),in(tags.location,(Salford,London)))";
+
+/**
+ * Example RQL offered on a collection's page. Each uses attributes that collection's resources
+ * actually have, so clicking one can match something.
+ */
+export function rqlExamplesFor(collection: string): string[] {
+  switch (collection) {
+    case "nodes":
+      return [...RQL_COMMON, "in(hostname,(host-a,host-b))"];
+    case "devices":
+      return [...RQL_COMMON, "eq(type,urn:x-nmos:device:generic)"];
+    case "sources":
+    case "flows":
+      return [...RQL_COMMON, RQL_FORMAT];
+    case "senders":
+    case "receivers":
+      return [...RQL_COMMON, RQL_TRANSPORT];
+    default:
+      return RQL_COMMON;
+  }
+}
 
 function crumbsFor(path: string): Crumb[] {
   const parts = path.split("/").filter(Boolean);
@@ -247,10 +267,12 @@ function queryForm(r: HtmlRequest, ver: string, col: string): string {
     col === "sources" || col === "flows"
       ? `<fieldset><legend>Ancestry (${esc(col)} only)</legend><div class="grid"><div><label for="aid">query.ancestry_id</label><input id="aid" class="mono" name="query.ancestry_id" value="${esc(str(q["query.ancestry_id"]))}" placeholder="resource UUID"></div><div><label for="aty">query.ancestry_type</label><select id="aty" name="query.ancestry_type"><option value=""></option><option value="children"${str(q["query.ancestry_type"]) === "children" ? " selected" : ""}>children</option><option value="parents"${str(q["query.ancestry_type"]) === "parents" ? " selected" : ""}>parents</option></select></div><div><label for="agen">query.ancestry_generations</label><input id="agen" name="query.ancestry_generations" type="number" min="1" max="32" value="${esc(str(q["query.ancestry_generations"]))}" placeholder="all (max 32)"></div></div></fieldset>`
       : "";
-  const chips = RQL_EXAMPLES.map(
-    (e) =>
-      `<button type="button" class="chip" data-v="${esc(e)}">${esc(e)}</button>`,
-  ).join("");
+  const chips = rqlExamplesFor(col)
+    .map(
+      (e) =>
+        `<button type="button" class="chip" data-v="${esc(e)}">${esc(e)}</button>`,
+    )
+    .join("");
   // paging.limit alone (set by the page-size control, or remembered) is not a query worth opening
   // the panel for.
   const active = Object.keys(q).some((k) => k !== "paging.limit");

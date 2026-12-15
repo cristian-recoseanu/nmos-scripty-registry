@@ -32,6 +32,7 @@ import {
   RqlSyntaxError,
   RqlUnsupportedError,
   rawQueryParam,
+  resolveRqlUrlParam,
 } from "../query/rql.js";
 import { validateSubscriptionRequest } from "../query/subscriptionRequest.js";
 import { projectResourceForQuery } from "../query/versionProjection.js";
@@ -167,7 +168,11 @@ export const queryRoutes: FastifyPluginAsync<{
       const filters = extractAttributeFilters(q);
       let matcher: ReturnType<typeof buildMatcher>;
       try {
-        matcher = buildMatcher(filters, rawQueryParam(req.url, "query.rql"));
+        const rawRql = rawQueryParam(req.url, "query.rql");
+        matcher = buildMatcher(
+          filters,
+          rawRql === undefined ? undefined : resolveRqlUrlParam(rawRql),
+        );
       } catch (err) {
         if (err instanceof RqlUnsupportedError) {
           return sendError(reply, 501, err.message, "query.rql");
