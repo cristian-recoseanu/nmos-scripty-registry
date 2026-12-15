@@ -359,11 +359,9 @@ export const queryRoutes: FastifyPluginAsync<{
         throw err;
       }
     }
-    const proto =
-      req.headers["x-forwarded-proto"] ??
-      (req as { protocol?: string }).protocol ??
-      "http";
-    const isHttps = String(proto).includes("https");
+    // `req.protocol` honours X-Forwarded-Proto only when TRUST_PROXY allows it; reading the header
+    // directly would let any client choose whether the advertised ws_href is ws:// or wss://.
+    const isHttps = req.protocol === "https";
     const secure = body.secure ?? isHttps;
     const authorization = body.authorization ?? false;
     const def = await subs.createSubscription({

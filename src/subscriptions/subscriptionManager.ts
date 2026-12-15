@@ -64,6 +64,10 @@ const DEFAULT_IDLE_TTL_SECONDS = 60;
 /**
  * Internal subscription state with WebSocket connections and buffering.
  */
+const DEFAULT_WS_MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
+const DEFAULT_WS_SNAPSHOT_CHUNK_SIZE = 2000;
+const DEFAULT_WS_MAX_PENDING_EVENTS = 10_000;
+
 type Internal = {
   def: SubscriptionDef;
   /**
@@ -81,7 +85,15 @@ type Internal = {
   sockets: Set<WebSocket>;
   socketStates: Map<
     WebSocket,
-    { syncing: boolean; buffered: ChangeEventRow[] }
+    {
+      syncing: boolean;
+      buffered: ChangeEventRow[];
+      /**
+       * Events this socket gets from `buffered` once its snapshot is done. They are also in the
+       * shared batch queue, so the batch must not send them to this socket a second time.
+       */
+      viaBuffer: Set<ChangeEventRow>;
+    }
   >;
   lastSendAt: number;
   queued: ChangeEventRow[];
@@ -225,7 +237,37 @@ export class SubscriptionManager implements SubscriptionEventSink {
   }
 
   /**
+   * Sends `msg` unless the socket is closed or too far behind.
+   *
+   * `ws.send()` never blocks: bytes the client has not read pile up in this process's memory. A
+   * client that stops reading would therefore grow the heap without limit, so a socket holding
+   * more than `wsMaxBufferedBytes` unsent is dropped instead. (A close frame would queue behind the
+   * backlog and never arrive, so the connection is terminated outright.)
+   * Returns true if the message was handed to the socket.
+   */
+  private safeSend(ws: WebSocket, msg: string): boolean {
+    if (ws.readyState !== ws.OPEN) return false;
+    const max = this.config.wsMaxBufferedBytes ?? DEFAULT_WS_MAX_BUFFERED_BYTES;
+    const buffered = ws.bufferedAmount ?? 0;
+    if (max > 0 && buffered > max) {
+      logger.warn("Dropping WebSocket: client is not keeping up", {
+        bufferedBytes: buffered,
+        limit: max,
+      });
+      ws.terminate();
+      return false;
+    }
+    ws.send(msg);
+    return true;
+  }
+
+  /**
    * Sends the initial resource snapshot to a newly connected WebSocket client.
+   *
+   * The snapshot is built and sent in slices of `wsSnapshotChunkSize` resources (default 2000),
+   * yielding to the event loop between slices, so a large registry neither blocks other requests
+   * nor produces one enormous message. A registry smaller than one slice is sent as a single grain,
+   * exactly as before; larger ones arrive as consecutive sync grains. Size 0 disables splitting.
    */
   private async sendInitialState(
     internal: Internal,
@@ -235,16 +277,31 @@ export class SubscriptionManager implements SubscriptionEventSink {
     if (!plural || ws.readyState !== ws.OPEN) return;
 
     const rows = await this.store.listResources(plural);
-    const changes = this.buildSnapshotChanges(internal, rows);
-    if (ws.readyState !== ws.OPEN) return;
-
-    const msg = buildGrainMessage({
-      config: this.config,
-      subscriptionId: internal.def.id,
-      topicPlural: plural,
-      changes,
-    });
-    ws.send(msg);
+    const configured =
+      this.config.wsSnapshotChunkSize ?? DEFAULT_WS_SNAPSHOT_CHUNK_SIZE;
+    const size = configured > 0 ? configured : Math.max(rows.length, 1);
+    let sent = 0;
+    for (let start = 0; ; start += size) {
+      const last = start + size >= rows.length;
+      const changes = this.buildSnapshotChanges(
+        internal,
+        rows.slice(start, start + size),
+      );
+      if (ws.readyState !== ws.OPEN) return;
+      // Always send at least one grain, even when nothing matches: clients expect the sync message.
+      if (changes.length > 0 || (last && sent === 0)) {
+        const msg = buildGrainMessage({
+          config: this.config,
+          subscriptionId: internal.def.id,
+          topicPlural: plural,
+          changes,
+        });
+        if (!this.safeSend(ws, msg)) return;
+        sent += 1;
+      }
+      if (last) break;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
     internal.lastSendAt = Date.now();
   }
 
@@ -595,7 +652,11 @@ export class SubscriptionManager implements SubscriptionEventSink {
     if (!s) return false;
     logger.info("Attaching WebSocket to subscription", { defId });
     s.sockets.add(ws);
-    s.socketStates.set(ws, { syncing: true, buffered: [] });
+    s.socketStates.set(ws, {
+      syncing: true,
+      buffered: [],
+      viaBuffer: new Set(),
+    });
     // A client has connected: extend the (possibly short, idle) row TTL straight away rather
     // than waiting for the next refresh tick.
     void this.store
@@ -635,8 +696,7 @@ export class SubscriptionManager implements SubscriptionEventSink {
         s,
         state.buffered.splice(0, state.buffered.length),
       );
-      if (msg && ws.readyState === ws.OPEN) {
-        ws.send(msg);
+      if (msg && this.safeSend(ws, msg)) {
         s.lastSendAt = Date.now();
       }
     }
@@ -679,8 +739,23 @@ export class SubscriptionManager implements SubscriptionEventSink {
           : !preMatches && postMatches
             ? { ...ev, pre_json: null }
             : ev;
-      for (const state of internal.socketStates.values()) {
-        if (state.syncing) state.buffered.push(evToDispatch);
+      const maxPending =
+        this.config.wsMaxPendingEvents ?? DEFAULT_WS_MAX_PENDING_EVENTS;
+      for (const [sock, state] of internal.socketStates) {
+        if (!state.syncing) continue;
+        if (maxPending > 0 && state.buffered.length >= maxPending) {
+          // Still receiving its snapshot and already this far behind: it will not catch up.
+          logger.warn(
+            "Dropping WebSocket: too many events queued during snapshot",
+            {
+              limit: maxPending,
+            },
+          );
+          sock.terminate();
+          continue;
+        }
+        state.buffered.push(evToDispatch);
+        state.viaBuffer.add(evToDispatch);
       }
       this.enqueue(internal, evToDispatch);
     }
@@ -722,10 +797,24 @@ export class SubscriptionManager implements SubscriptionEventSink {
     internal.lastSendAt = Date.now();
     for (const sock of internal.sockets) {
       const state = internal.socketStates.get(sock);
-      if (state?.syncing) continue;
-      if (sock.readyState === sock.OPEN) {
-        sock.send(msg);
+      if (state?.syncing) {
+        // Its buffer will deliver these after the snapshot; nothing to remember once they have
+        // passed through the batch.
+        for (const ev of batch) state.viaBuffer.delete(ev);
+        continue;
       }
+      if (state && state.viaBuffer.size > 0) {
+        // The snapshot finished before this batch was flushed: events already sent from the buffer
+        // must not go out again.
+        const fresh = batch.filter((ev) => !state.viaBuffer.delete(ev));
+        if (fresh.length === 0) continue;
+        if (fresh.length < batch.length) {
+          const own = this.buildBatchMessage(internal, fresh);
+          if (own) this.safeSend(sock, own);
+          continue;
+        }
+      }
+      this.safeSend(sock, msg);
     }
   }
 }

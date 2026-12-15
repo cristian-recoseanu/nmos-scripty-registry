@@ -13,6 +13,7 @@ import { sendError } from "../errors.js";
 import { queryRoutes } from "../routes/query.js";
 import { registrationRoutes } from "../routes/registration.js";
 import { registerHtmlViews } from "../html/plugin.js";
+import { WebSocketKeepAlive } from "./wsKeepAlive.js";
 import { ResourceValidator } from "../schemas/resourceValidator.js";
 import { xNmosBrowseRoutes } from "../routes/xNmosBrowse.js";
 import type { RegistryPort } from "../store/registryPort.js";
@@ -43,6 +44,8 @@ export async function createApp(opts: CreateAppOptions) {
   const app = Fastify({
     logger,
     routerOptions: { ignoreTrailingSlash: true },
+    // Only believe X-Forwarded-* from proxies the operator has said to trust (default: none).
+    trustProxy: config.trustProxy ?? false,
   });
   await app.register(cors, {
     origin: true,
@@ -122,7 +125,18 @@ export async function createApp(opts: CreateAppOptions) {
     winstonLogger.info("Registered API routes", { apiPathVersion });
   }
 
+  const keepAlive = new WebSocketKeepAlive(
+    (config.wsPingIntervalSeconds ?? 30) * 1000,
+  );
+  keepAlive.start();
+  app.addHook("onClose", async () => keepAlive.stop());
+  const maxConnections = config.wsMaxConnections ?? 5000;
+
   app.get("/ws", { websocket: true }, (socket, req) => {
+    // Without a handler an `error` event on the socket would be thrown as an uncaught exception.
+    socket.on("error", (err: Error) => {
+      winstonLogger.warn("WebSocket error", { error: String(err) });
+    });
     const url = new URL(req.url, `http://${req.headers.host ?? "localhost"}`);
     const uid = url.searchParams.get("uid");
     if (!uid) {
@@ -130,15 +144,33 @@ export async function createApp(opts: CreateAppOptions) {
       socket.close(1008, "unknown subscription");
       return;
     }
+    if (
+      maxConnections > 0 &&
+      app.websocketServer.clients.size > maxConnections
+    ) {
+      winstonLogger.warn("WebSocket connection limit reached", {
+        limit: maxConnections,
+      });
+      socket.close(1013, "too many connections");
+      return;
+    }
     winstonLogger.info("WebSocket connection attempt", { uid });
-    void subs.attachSocket(uid, socket).then((ok) => {
-      if (!ok) {
-        winstonLogger.warn("WebSocket attach failed", { uid });
-        socket.close(1008, "unknown subscription");
-      } else {
-        winstonLogger.info("WebSocket attached successfully", { uid });
-      }
-    });
+    keepAlive.track(socket);
+    subs
+      .attachSocket(uid, socket)
+      .then((ok) => {
+        if (!ok) {
+          winstonLogger.warn("WebSocket attach failed", { uid });
+          socket.close(1008, "unknown subscription");
+        }
+      })
+      .catch((err: unknown) => {
+        winstonLogger.error("WebSocket attach threw", {
+          uid,
+          error: String(err),
+        });
+        socket.close(1011, "internal error");
+      });
   });
 
   app.setNotFoundHandler(async (_req, reply) => {

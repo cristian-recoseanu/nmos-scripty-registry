@@ -3,10 +3,12 @@
  *
  * Tests API version normalization and parsing functions.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  loadConfig,
   normalizeApiPathVersion,
   parseSupportedApiVersions,
+  parseTrustProxy,
   validateScyllaSettings,
 } from "./config.js";
 
@@ -78,5 +80,54 @@ describe("validateScyllaSettings", () => {
     expect(() => validateScyllaSettings({ ...ok, password: "p" })).toThrow(
       /together/,
     );
+  });
+});
+
+describe("parseTrustProxy", () => {
+  it("defaults to not trusting anything", () => {
+    expect(parseTrustProxy("")).toBe(false);
+    expect(parseTrustProxy("false")).toBe(false);
+    expect(parseTrustProxy("FALSE")).toBe(false);
+  });
+  it("accepts true and address lists", () => {
+    expect(parseTrustProxy("true")).toBe(true);
+    expect(parseTrustProxy("10.0.0.1, 192.168.0.0/16")).toEqual([
+      "10.0.0.1",
+      "192.168.0.0/16",
+    ]);
+  });
+  it("rejects hop counts rather than silently treating them as an address", () => {
+    expect(() => parseTrustProxy("2")).toThrow(/hop counts/);
+  });
+});
+
+describe("WebSocket settings", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("have safe defaults", () => {
+    const c = loadConfig();
+    expect(c.trustProxy).toBe(false);
+    expect(c.wsPingIntervalSeconds).toBe(30);
+    expect(c.wsMaxBufferedBytes).toBe(8 * 1024 * 1024);
+    expect(c.wsSnapshotChunkSize).toBe(2000);
+    expect(c.wsMaxPendingEvents).toBe(10_000);
+    expect(c.wsMaxConnections).toBe(5000);
+  });
+
+  it("are read from the environment and validated", () => {
+    vi.stubEnv("WS_PING_INTERVAL_SECONDS", "5");
+    vi.stubEnv("WS_SNAPSHOT_CHUNK_SIZE", "0");
+    vi.stubEnv("TRUST_PROXY", "true");
+    const c = loadConfig();
+    expect(c.wsPingIntervalSeconds).toBe(5);
+    expect(c.wsSnapshotChunkSize).toBe(0);
+    expect(c.trustProxy).toBe(true);
+
+    for (const bad of ["abc", "-1", "1.5", ""]) {
+      vi.stubEnv("WS_MAX_CONNECTIONS", bad);
+      // an empty value falls back to the default; everything else is rejected
+      if (bad === "") expect(() => loadConfig()).not.toThrow();
+      else expect(() => loadConfig(), bad).toThrow(/WS_MAX_CONNECTIONS/);
+    }
   });
 });

@@ -67,6 +67,25 @@ export type RegistryConfig = {
    */
   readModelReconcileSeconds?: number;
   /**
+   * Which proxies' `X-Forwarded-*` headers are believed (Fastify `trustProxy`). Default false:
+   * the headers are ignored, so a client cannot choose the protocol the registry thinks it was
+   * reached with. Set true behind a reverse proxy you control, or give the proxies' addresses/CIDRs.
+   */
+  trustProxy?: boolean | string[];
+  /** Seconds between WebSocket pings; clients that miss one are dropped. 0 disables. Default 30. */
+  wsPingIntervalSeconds?: number;
+  /** A WebSocket with more than this many unsent bytes queued is dropped as too slow. Default 8 MiB. */
+  wsMaxBufferedBytes?: number;
+  /**
+   * Resources per message in the initial snapshot sent on connect. Larger registries are split
+   * into consecutive sync grains. 0 sends everything in one message. Default 2000.
+   */
+  wsSnapshotChunkSize?: number;
+  /** Live events held for a client that is still receiving its snapshot, before it is dropped. Default 10000. */
+  wsMaxPendingEvents?: number;
+  /** Open WebSocket connections allowed in total. Default 5000. */
+  wsMaxConnections?: number;
+  /**
    * Validate registered resources against the AMWA IS-04 JSON schemas for the API version they are
    * registered under (400 on failure). Default true; set false to accept non-conformant Nodes.
    * API versions without vendored schemas are never validated.
@@ -129,6 +148,32 @@ export function parseSupportedApiVersions(raw: string): string[] {
     if (!pa || !pb) return a.localeCompare(b);
     return pa.major - pb.major || pa.minor - pb.minor;
   });
+}
+
+/** Reads a non-negative integer setting, failing clearly on anything else. */
+function envNonNegInt(name: string, fallback: number): number {
+  const raw = envOptional(name, String(fallback)).trim();
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n)) {
+    throw new Error(`${name} must be a non-negative integer (got "${raw}")`);
+  }
+  return n;
+}
+
+/** Parses TRUST_PROXY: true/false, or a comma-separated list of proxy addresses/CIDRs. */
+export function parseTrustProxy(raw: string): boolean | string[] {
+  const v = raw.trim();
+  if (v === "" || v.toLowerCase() === "false") return false;
+  if (v.toLowerCase() === "true") return true;
+  if (/^\d+$/.test(v)) {
+    throw new Error(
+      "TRUST_PROXY hop counts are not supported; use true or a list of proxy addresses",
+    );
+  }
+  return v
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean);
 }
 
 /**
@@ -235,6 +280,15 @@ export function loadConfig(): RegistryConfig {
   if (!Number.isFinite(subscriptionSyncMs) || subscriptionSyncMs < 100) {
     throw new Error("SUBSCRIPTION_SYNC_MS must be a number >= 100");
   }
+  const trustProxy = parseTrustProxy(envOptional("TRUST_PROXY", "false"));
+  const wsPingIntervalSeconds = envNonNegInt("WS_PING_INTERVAL_SECONDS", 30);
+  const wsMaxBufferedBytes = envNonNegInt(
+    "WS_MAX_BUFFERED_BYTES",
+    8 * 1024 * 1024,
+  );
+  const wsSnapshotChunkSize = envNonNegInt("WS_SNAPSHOT_CHUNK_SIZE", 2000);
+  const wsMaxPendingEvents = envNonNegInt("WS_MAX_PENDING_EVENTS", 10_000);
+  const wsMaxConnections = envNonNegInt("WS_MAX_CONNECTIONS", 5000);
   const readModelReconcileSeconds = Number(
     envOptional("READ_MODEL_RECONCILE_SECONDS", "60"),
   );
@@ -287,6 +341,12 @@ export function loadConfig(): RegistryConfig {
     subscriptionIdleTtlSeconds,
     subscriptionSyncMs,
     readModelReconcileSeconds,
+    trustProxy,
+    wsPingIntervalSeconds,
+    wsMaxBufferedBytes,
+    wsSnapshotChunkSize,
+    wsMaxPendingEvents,
+    wsMaxConnections,
     validateRegistrations,
     registrationBlockCrossOriginWrites,
     registrationAllowedOrigins,
@@ -312,6 +372,12 @@ export function loadConfig(): RegistryConfig {
     subscriptionIdleTtlSeconds,
     subscriptionSyncMs,
     readModelReconcileSeconds,
+    trustProxy,
+    wsPingIntervalSeconds,
+    wsMaxBufferedBytes,
+    wsSnapshotChunkSize,
+    wsMaxPendingEvents,
+    wsMaxConnections,
     validateRegistrations,
     registrationBlockCrossOriginWrites,
     registrationAllowedOrigins,

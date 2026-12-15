@@ -69,6 +69,8 @@ services:
       HEARTBEAT_GC_INTERVAL_SECONDS: ${HEARTBEAT_GC_INTERVAL_SECONDS:-12}
       PUBLIC_HTTP_BASE: http://${EXTERNAL_HOST:-127.0.0.1}:${LB_PORT:-8080}
       PUBLIC_WS_BASE: ws://${EXTERNAL_HOST:-127.0.0.1}:${LB_PORT:-8080}
+      # Only nginx is published, so its X-Forwarded-* headers can be believed.
+      TRUST_PROXY: "true"
     restart: unless-stopped
 
   registry-2:
@@ -93,6 +95,8 @@ services:
       HEARTBEAT_GC_INTERVAL_SECONDS: ${HEARTBEAT_GC_INTERVAL_SECONDS:-12}
       PUBLIC_HTTP_BASE: http://${EXTERNAL_HOST:-127.0.0.1}:${LB_PORT:-8080}
       PUBLIC_WS_BASE: ws://${EXTERNAL_HOST:-127.0.0.1}:${LB_PORT:-8080}
+      # Only nginx is published, so its X-Forwarded-* headers can be believed.
+      TRUST_PROXY: "true"
     restart: unless-stopped
 
   nginx:
