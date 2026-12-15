@@ -59,6 +59,8 @@ const PATH_TO_PLURAL: Record<string, ResourcePlural> = {
  */
 const PARAMS_SKIP = new Set(["query.downgrade", "query.rql"]);
 
+const DEFAULT_IDLE_TTL_SECONDS = 60;
+
 /**
  * Internal subscription state with WebSocket connections and buffering.
  */
@@ -313,11 +315,26 @@ export class SubscriptionManager implements SubscriptionEventSink {
     });
     // Persisted storage is required for multi-instance Query API consistency (`GET /subscriptions`).
     // The `persist` flag only controls deletion after the last WS client disconnects.
-    await this.store.savePersistedSubscription(
-      cassandra.types.Uuid.fromString(def.id),
-      JSON.stringify(def),
-      this.config.persistedSubscriptionTtlSeconds,
-    );
+    // A non-persistent subscription is first stored with a short TTL: if no client ever attaches
+    // a WebSocket (on any instance) the row expires and every instance discards it. Attaching a
+    // socket re-saves the row with the full TTL (see attachSocket / refreshPersistedTtls).
+    const ttl = def.persist
+      ? this.config.persistedSubscriptionTtlSeconds
+      : Math.min(
+          this.config.subscriptionIdleTtlSeconds ?? DEFAULT_IDLE_TTL_SECONDS,
+          this.config.persistedSubscriptionTtlSeconds,
+        );
+    try {
+      await this.store.savePersistedSubscription(
+        cassandra.types.Uuid.fromString(def.id),
+        JSON.stringify(def),
+        ttl,
+      );
+    } catch (err) {
+      // Do not leave a subscription that was never stored (and so is not visible cluster-wide).
+      this.subs.delete(id);
+      throw err;
+    }
     const entry = this.subs.get(id)!;
     entry.syncedFromStore = true;
     entry.syncedAt = Date.now();
@@ -383,7 +400,20 @@ export class SubscriptionManager implements SubscriptionEventSink {
    */
   async delete(defId: string): Promise<boolean> {
     const s = this.subs.get(defId);
-    if (!s) return false;
+    if (!s) {
+      // The subscription may have been created on another instance and not yet synced here.
+      let id: cassandra.types.Uuid;
+      try {
+        id = cassandra.types.Uuid.fromString(defId);
+      } catch {
+        return false;
+      }
+      const row = await this.store.getPersistedSubscription(id);
+      if (!row) return false;
+      await this.store.deletePersistedSubscription(id);
+      logger.info("Subscription deleted from store", { defId });
+      return true;
+    }
     for (const sock of s.sockets) {
       try {
         sock.close();
@@ -398,6 +428,11 @@ export class SubscriptionManager implements SubscriptionEventSink {
     );
     logger.info("Subscription deleted from manager", { defId });
     return true;
+  }
+
+  /** Number of subscriptions currently known to this instance. */
+  count(): number {
+    return this.subs.size;
   }
 
   /**
@@ -545,6 +580,20 @@ export class SubscriptionManager implements SubscriptionEventSink {
     logger.info("Attaching WebSocket to subscription", { defId });
     s.sockets.add(ws);
     s.socketStates.set(ws, { syncing: true, buffered: [] });
+    // A client has connected: extend the (possibly short, idle) row TTL straight away rather
+    // than waiting for the next refresh tick.
+    void this.store
+      .savePersistedSubscription(
+        cassandra.types.Uuid.fromString(defId),
+        JSON.stringify(s.def),
+        this.config.persistedSubscriptionTtlSeconds,
+      )
+      .catch((err: unknown) => {
+        logger.warn("Failed to refresh subscription TTL on attach", {
+          defId,
+          error: String(err),
+        });
+      });
     ws.on("close", () => {
       const cur = this.subs.get(defId);
       if (!cur) return;

@@ -51,6 +51,41 @@ export async function createApp(opts: CreateAppOptions) {
   await app.register(websocket);
   winstonLogger.info("Registered CORS and WebSocket plugins");
 
+  // Optional CSRF defence for the Registration API (off by default, since the AMWA conformance
+  // suite sends `Origin: null` on its writes). CORS headers, including the advertised POST/DELETE
+  // methods, are required by IS-04 and are left untouched; when enabled, a browser performing a
+  // cross-origin write on behalf of a web page must come from an explicitly allowed origin.
+  // Nodes are not browsers and send no Origin header.
+  const allowedWriteOrigins = new Set(config.registrationAllowedOrigins ?? []);
+  app.addHook("onRequest", async (req, reply) => {
+    if (!config.registrationBlockCrossOriginWrites) return;
+    if (
+      req.method === "GET" ||
+      req.method === "HEAD" ||
+      req.method === "OPTIONS"
+    )
+      return;
+    if (!req.url.startsWith("/x-nmos/registration/")) return;
+    const origin = req.headers.origin;
+    if (origin === undefined) return;
+    if (allowedWriteOrigins.has("*") || allowedWriteOrigins.has(origin)) return;
+    try {
+      if (new URL(origin).host === req.headers.host) return;
+    } catch {
+      /* malformed Origin: refuse below */
+    }
+    winstonLogger.warn("Refused cross-origin Registration API write", {
+      origin,
+      method: req.method,
+    });
+    return sendError(
+      reply,
+      403,
+      "Cross-origin writes to the Registration API are not permitted",
+      null,
+    );
+  });
+
   app.addHook("onSend", async (_req, reply, payload) => {
     const contentType = reply.getHeader("content-type");
     if (typeof contentType !== "string") return payload;
@@ -77,6 +112,7 @@ export async function createApp(opts: CreateAppOptions) {
       store,
       subs,
       apiPathVersion,
+      config,
       prefix: `/x-nmos/query/${apiPathVersion}`,
     });
     winstonLogger.info("Registered API routes", { apiPathVersion });

@@ -58,7 +58,7 @@ export class InMemoryRegistryStore implements RegistryPort {
   >();
   private readonly persistedSubs = new Map<
     string,
-    { id: cassandra.types.Uuid; json: string }
+    { id: cassandra.types.Uuid; json: string; expiresAt: number }
   >();
 
   /**
@@ -212,9 +212,13 @@ export class InMemoryRegistryStore implements RegistryPort {
   async savePersistedSubscription(
     id: cassandra.types.Uuid,
     json: string,
-    _ttlSeconds: number,
+    ttlSeconds: number,
   ): Promise<void> {
-    this.persistedSubs.set(id.toString(), { id, json });
+    this.persistedSubs.set(id.toString(), {
+      id,
+      json,
+      expiresAt: Date.now() + ttlSeconds * 1000,
+    });
   }
 
   /**
@@ -230,7 +234,9 @@ export class InMemoryRegistryStore implements RegistryPort {
   async getPersistedSubscription(
     id: cassandra.types.Uuid,
   ): Promise<{ id: cassandra.types.Uuid; json: string } | null> {
-    return this.persistedSubs.get(id.toString()) ?? null;
+    this.expirePersistedSubs();
+    const row = this.persistedSubs.get(id.toString());
+    return row ? { id: row.id, json: row.json } : null;
   }
 
   /**
@@ -239,7 +245,19 @@ export class InMemoryRegistryStore implements RegistryPort {
   async listPersistedSubscriptions(): Promise<
     Array<{ id: cassandra.types.Uuid; json: string }>
   > {
-    return [...this.persistedSubs.values()];
+    this.expirePersistedSubs();
+    return [...this.persistedSubs.values()].map((r) => ({
+      id: r.id,
+      json: r.json,
+    }));
+  }
+
+  /** Drops persisted subscriptions whose TTL has elapsed (mirrors Scylla row TTLs). */
+  private expirePersistedSubs(): void {
+    const now = Date.now();
+    for (const [k, v] of this.persistedSubs) {
+      if (v.expiresAt <= now) this.persistedSubs.delete(k);
+    }
   }
 
   /**
