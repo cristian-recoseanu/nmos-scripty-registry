@@ -31,6 +31,8 @@ function testConfig(): RegistryConfig {
     changeLogTtlSeconds: 3600,
     persistedSubscriptionTtlSeconds: 86400,
     heartbeatGcIntervalSeconds: 12,
+    // These tests register minimal payloads; schema validation has its own tests.
+    validateRegistrations: false,
   };
 }
 

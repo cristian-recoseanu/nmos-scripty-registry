@@ -74,6 +74,12 @@ All query features from [IS-04 APIs - Query Parameters](https://specs.amwa.tv/is
 
 Filters are applied before paging.
 
+### Registration validation and version translation
+
+Resources posted to the Registration API are validated against the AMWA IS-04 JSON schemas for the API version in the URL. The schemas are vendored, unmodified, in [`schemas/is04/`](schemas/is04/README.md) for v1.0–v1.3 (API versions without a schema set are accepted unvalidated, with a startup warning). Invalid resources get `400` with the failing paths in `debug`; this includes ids that are not lower-case UUIDs, so a resource cannot exist under two spellings of its id. Set `VALIDATE_REGISTRATIONS=false` to accept non-conformant Nodes.
+
+A Query API request for an older minor version than a resource was registered with (the URL version, or `query.downgrade`) receives the resource with the keys added in between removed, following the translation tables of the IS-04 [Upgrade Path](https://specs.amwa.tv/is-04/) document one minor version at a time (v1.3→v1.2→v1.1→v1.0). The same translation is applied to WebSocket subscription events.
+
 ### Browsing from a web browser
 
 Requests whose `Accept` header prefers `text/html` (i.e. a browser) get an HTML view of any `GET` under `/x-nmos`; every other client (no `Accept`, `*/*`, `application/json`) still gets JSON, and responses carry `Vary: Accept`. The HTML views provide:
@@ -172,6 +178,7 @@ Wait until Scylla accepts CQL on `9042`, then start the registry.
 | `HEARTBEAT_GC_INTERVAL_SECONDS` | `12`                      | Heartbeat garbage collection interval (IS-04 default)                                                                                                                                                         |
 | `MAX_SUBSCRIPTIONS`             | `1000`                    | Maximum number of Query API subscriptions; further `POST /subscriptions` get `503` with `Retry-After`                                                                                                         |
 | `SUBSCRIPTION_IDLE_TTL_SECONDS` | `60`                      | A non-persistent subscription that no WebSocket client connects to within this time is discarded on every instance                                                                                            |
+| `VALIDATE_REGISTRATIONS`        | `true`                    | Validate registered resources against the vendored AMWA IS-04 JSON schemas for the URL's API version (`400` with details on failure). Set `false` to accept non-conformant Nodes                              |
 | `REGISTRATION_BLOCK_CROSS_ORIGIN_WRITES` | `false`          | When `true`, refuse browser (`Origin`-bearing) `POST`/`DELETE` requests to the Registration API from other origins. See below                                                                              |
 | `REGISTRATION_ALLOWED_ORIGINS`  | _(none)_                  | Comma-separated origins (or `*`) still allowed to write when the block above is enabled                                                                                                                       |
 | `LOG_LEVEL`                      | `info`                    | Logging level (e.g., `info`, `debug`, `warn`, `error`)                                                                                                                                                        |
