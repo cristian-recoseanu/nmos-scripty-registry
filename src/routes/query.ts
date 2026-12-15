@@ -135,7 +135,7 @@ export const queryRoutes: FastifyPluginAsync<{
         );
       }
       const dg = resolveDowngrade(q, reply);
-      if (!dg) return;
+      if (!dg) return reply;
       const ancestry = parseAncestry(q);
       if (!ancestry.ok) {
         return sendError(reply, ancestry.status, ancestry.error, null);
@@ -258,7 +258,7 @@ export const queryRoutes: FastifyPluginAsync<{
         );
       }
       const dg = resolveDowngrade(q, reply);
-      if (!dg) return;
+      if (!dg) return reply;
       const { unsupported } = assertSupportedQueryParams(q);
       if (unsupported.length) {
         return sendError(

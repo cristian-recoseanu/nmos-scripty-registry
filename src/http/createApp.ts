@@ -12,6 +12,7 @@ import type { RegistryConfig } from "../config.js";
 import { sendError } from "../errors.js";
 import { queryRoutes } from "../routes/query.js";
 import { registrationRoutes } from "../routes/registration.js";
+import { registerHtmlViews } from "../html/plugin.js";
 import { xNmosBrowseRoutes } from "../routes/xNmosBrowse.js";
 import type { RegistryPort } from "../store/registryPort.js";
 import type { SubscriptionManager } from "../subscriptions/subscriptionManager.js";
@@ -62,6 +63,7 @@ export async function createApp(opts: CreateAppOptions) {
     return payload;
   });
 
+  registerHtmlViews(app);
   await app.register(xNmosBrowseRoutes, { config });
   winstonLogger.info("Registered x-nmos browse routes");
 

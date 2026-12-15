@@ -74,6 +74,17 @@ All query features from [IS-04 APIs - Query Parameters](https://specs.amwa.tv/is
 
 Filters are applied before paging.
 
+### Browsing from a web browser
+
+Requests whose `Accept` header prefers `text/html` (i.e. a browser) get an HTML view of any `GET` under `/x-nmos`; every other client (no `Accept`, `*/*`, `application/json`) still gets JSON, and responses carry `Vary: Accept`. The HTML views provide:
+
+- index pages with links to API versions and collections
+- Query API collections with page size, order, `paging.since`/`until`, previous/next/first/last buttons, downgrade, attribute filters, an RQL box with examples and ancestry controls (Sources and Flows), pre-filled from the current URL
+- formatted, collapsible JSON where `http(s)` URLs (e.g. Node `href`s, `api.endpoints` hosts, Device `controls`) and references to other resources (`node_id`, `device_id`, `parents`, ...) are clickable
+- "Raw JSON" and "Copy JSON" buttons, and errors rendered as readable pages
+
+All resource data is HTML-escaped and pages are served with a nonce-based Content-Security-Policy.
+
 ## Build and run
 
 ### Prerequisites
