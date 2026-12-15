@@ -13,6 +13,7 @@ import {
   backfillNodeHealth,
   HeartbeatCleanupService,
 } from "./store/heartbeatCleanupService.js";
+import { OrphanSweeper } from "./store/orphanSweeper.js";
 import { ChangePoller } from "./subscriptions/changePoller.js";
 import { SubscriptionManager } from "./subscriptions/subscriptionManager.js";
 import { PersistedSubscriptionSyncPoller } from "./subscriptions/persistedSubscriptionSyncPoller.js";
@@ -69,9 +70,25 @@ async function main() {
   cleanupService.start();
   logger.info("Heartbeat cleanup service started");
 
-  const app = await createApp({ config, store, subs });
+  const orphanSweeper = new OrphanSweeper(
+    store,
+    (config.orphanSweepSeconds ?? 0) * 1000,
+  );
+  orphanSweeper.start();
 
+  // Declared before the app so the readiness probe can report "not ready" as soon as shutdown starts,
+  // letting a load balancer stop sending traffic while in-flight requests finish.
   let shuttingDown = false;
+  const app = await createApp({
+    config,
+    store,
+    subs,
+    readiness: async () => {
+      if (shuttingDown) throw new Error("shutting down");
+      await scylla.client.execute("SELECT key FROM system.local");
+    },
+  });
+
   const shutdown = async (reason: string, exitCode = 0) => {
     if (shuttingDown) {
       // A second signal means "now".
@@ -89,6 +106,7 @@ async function main() {
         },
         { name: "change poller", run: () => poller.stop() },
         { name: "heartbeat cleanup", run: () => cleanupService.stop() },
+        { name: "orphan sweep", run: () => orphanSweeper.stop() },
         { name: "read model reconcile", run: () => store.stop() },
         { name: "subscription timers", run: () => subs.shutdown() },
         // ...then tell WebSocket clients to reconnect elsewhere, rather than just dropping them...

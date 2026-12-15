@@ -74,3 +74,67 @@ describe("GET /healthz", () => {
     await app.close();
   });
 });
+
+describe("GET /readyz", () => {
+  async function app(readiness?: () => Promise<void>) {
+    const store = new InMemoryRegistryStore();
+    return createApp({
+      config,
+      store,
+      subs: new SubscriptionManager(config, store),
+      logger: false,
+      readiness,
+    });
+  }
+
+  it("is ready when there is no check, or the check passes", async () => {
+    for (const a of [await app(), await app(async () => {})]) {
+      const res = await a.inject({ method: "GET", url: "/readyz" });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ status: "ready" });
+      await a.close();
+    }
+  });
+
+  it("answers 503 with the reason when the check fails", async () => {
+    const a = await app(async () => {
+      throw new Error("no host available");
+    });
+    const res = await a.inject({ method: "GET", url: "/readyz" });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toEqual({
+      code: 503,
+      error: "Not ready",
+      debug: "no host available",
+    });
+    await a.close();
+  });
+
+  it("answers 503 when the check hangs, instead of hanging too", async () => {
+    const a = await app(() => new Promise(() => {}));
+    const started = Date.now();
+    const res = await a.inject({ method: "GET", url: "/readyz" });
+    expect(res.statusCode).toBe(503);
+    expect(res.json().debug).toContain("timed out");
+    expect(Date.now() - started).toBeLessThan(4000);
+    await a.close();
+  });
+
+  it("is not throttled by the rate limiter", async () => {
+    const store = new InMemoryRegistryStore();
+    const a = await createApp({
+      config: { ...config, rateLimitPerMinute: 2 },
+      store,
+      subs: new SubscriptionManager(config, store),
+      logger: false,
+    });
+    const codes: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      codes.push(
+        (await a.inject({ method: "GET", url: "/readyz" })).statusCode,
+      );
+    }
+    expect(codes).toEqual([200, 200, 200, 200, 200, 200]);
+    await a.close();
+  });
+});
