@@ -6,6 +6,7 @@
  */
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import cassandra from "cassandra-driver";
+import type { RegistryConfig } from "../config.js";
 import { sendError } from "../errors.js";
 import {
   type ParsedIs04Version,
@@ -32,6 +33,7 @@ import {
   RqlUnsupportedError,
   rawQueryParam,
 } from "../query/rql.js";
+import { validateSubscriptionRequest } from "../query/subscriptionRequest.js";
 import { projectResourceForQuery } from "../query/versionProjection.js";
 import { taiNow } from "../tai.js";
 import type { RegistryPort, ResourcePlural } from "../store/registryPort.js";
@@ -70,8 +72,9 @@ export const queryRoutes: FastifyPluginAsync<{
   store: RegistryPort;
   subs: SubscriptionManager;
   apiPathVersion: string;
+  config: RegistryConfig;
 }> = async (app, opts) => {
-  const { store, subs, apiPathVersion } = opts;
+  const { store, subs, apiPathVersion, config } = opts;
   const pathVerParsed = parseIs04Version(apiPathVersion);
   if (!pathVerParsed) {
     throw new Error(`Invalid Query API path version: ${apiPathVersion}`);
@@ -306,15 +309,24 @@ export const queryRoutes: FastifyPluginAsync<{
 
   app.options("/subscriptions", async (_req, reply) => reply.code(200).send());
   app.post("/subscriptions", async (req, reply) => {
-    const body = (await req.body) as SubPost;
+    const invalid = validateSubscriptionRequest(req.body);
+    if (invalid) return sendError(reply, 400, invalid, null);
+    const body = req.body as SubPost;
     logger.info("Creating subscription", {
-      resource_path: body?.resource_path,
+      resource_path: body.resource_path,
     });
-    if (!body?.resource_path) {
-      return sendError(reply, 400, "resource_path required", null);
-    }
     if (!subs.pathToPlural(body.resource_path)) {
       return sendError(reply, 400, "Invalid resource_path", null);
+    }
+    const maxSubs = config.maxSubscriptions ?? 1000;
+    if (subs.count() >= maxSubs) {
+      void reply.header("Retry-After", "30");
+      return sendError(
+        reply,
+        503,
+        "Too many subscriptions",
+        `limit of ${maxSubs} subscriptions reached`,
+      );
     }
     const downgradeP = body.params?.["query.downgrade"];
     if (downgradeP !== undefined && downgradeP !== null) {
@@ -367,7 +379,7 @@ export const queryRoutes: FastifyPluginAsync<{
       id: def.id,
       resource_path: def.resource_path,
     });
-    const location = `${req.url}/${def.id}`;
+    const location = `/x-nmos/query/${apiPathVersion}/subscriptions/${def.id}`;
     void reply.header("Location", location);
     return reply.code(201).send(def);
   });
@@ -384,13 +396,19 @@ export const queryRoutes: FastifyPluginAsync<{
   app.get("/subscriptions/:subscriptionId", async (req, reply) => {
     const { subscriptionId } = req.params as { subscriptionId: string };
     const s = await subs.get(subscriptionId);
-    if (!s) return sendError(reply, 404, "Not found", null);
+    if (!s || s.queryApiPathVersion !== apiPathVersion) {
+      return sendError(reply, 404, "Not found", null);
+    }
     return reply.send(s);
   });
 
   app.delete("/subscriptions/:subscriptionId", async (req, reply) => {
     const { subscriptionId } = req.params as { subscriptionId: string };
     logger.info("Deleting subscription", { subscriptionId });
+    const existing = await subs.get(subscriptionId);
+    if (!existing || existing.queryApiPathVersion !== apiPathVersion) {
+      return sendError(reply, 404, "Not found", null);
+    }
     const ok = await subs.delete(subscriptionId);
     if (!ok) return sendError(reply, 404, "Not found", null);
     logger.info("Subscription deleted", { subscriptionId });

@@ -154,14 +154,30 @@ export type Paging = {
 
 export class PagingError extends Error {}
 
+/** IS-04 timestamp: `<seconds>:<nanoseconds>`, both non-negative integers, nanoseconds < 1e9. */
+const TAI_RE = /^\d+:\d{1,9}$/;
+
 /**
  * Parses paging parameters from query string.
  * Defaults to update order if not specified.
  * Returns a default limit of 50 when no limit is provided to ensure pagination is always in use.
  */
 export function parsePaging(q: Record<string, string | undefined>): Paging {
-  const order = q["paging.order"] === "create" ? "create" : "update";
-  const limitRaw = q["paging.limit"];
+  // Empty values (e.g. from an unfilled HTML form field) are treated as absent.
+  const get = (k: string): string | undefined =>
+    q[k] === undefined || q[k] === "" ? undefined : q[k];
+
+  const orderRaw = get("paging.order");
+  if (
+    orderRaw !== undefined &&
+    orderRaw !== "create" &&
+    orderRaw !== "update"
+  ) {
+    throw new PagingError("Invalid paging.order");
+  }
+  const order = orderRaw === "create" ? "create" : "update";
+
+  const limitRaw = get("paging.limit");
   let limit: number;
   if (limitRaw !== undefined) {
     const parsedLimit = Number(limitRaw);
@@ -176,8 +192,15 @@ export function parsePaging(q: Record<string, string | undefined>): Paging {
   } else {
     limit = 50;
   }
-  const since = q["paging.since"] ?? undefined;
-  const until = q["paging.until"] ?? undefined;
+
+  const since = get("paging.since");
+  const until = get("paging.until");
+  if (since !== undefined && !TAI_RE.test(since)) {
+    throw new PagingError("Invalid paging.since");
+  }
+  if (until !== undefined && !TAI_RE.test(until)) {
+    throw new PagingError("Invalid paging.until");
+  }
   if (
     since !== undefined &&
     until !== undefined &&

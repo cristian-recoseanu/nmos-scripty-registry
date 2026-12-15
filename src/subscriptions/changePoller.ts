@@ -19,6 +19,7 @@ export class ChangePoller {
   private readonly sink: SubscriptionEventSink;
   private readonly intervalMs: number;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private polling = false;
   private readonly lastIdPerBucket = new Map<
     string,
     cassandra.types.TimeUuid | undefined
@@ -103,12 +104,20 @@ export class ChangePoller {
    * Performs a single poll of all relevant hour buckets.
    */
   async poll() {
-    for (const b of this.bucketsToScan()) {
-      try {
-        await this.pollBucket(b);
-      } catch (err) {
-        logger.error("Change poll failed", { bucket: b, error: err });
+    // Never overlap polls: concurrent runs would read the same cursor and dispatch the same
+    // events twice. A tick that finds a poll still running is skipped.
+    if (this.polling) return;
+    this.polling = true;
+    try {
+      for (const b of this.bucketsToScan()) {
+        try {
+          await this.pollBucket(b);
+        } catch (err) {
+          logger.error("Change poll failed", { bucket: b, error: err });
+        }
       }
+    } finally {
+      this.polling = false;
     }
   }
 }

@@ -147,7 +147,10 @@ export const registrationRoutes: FastifyPluginAsync<{
       if (!body?.type || !body.data || typeof body.data !== "object") {
         return sendError(reply, 400, "Invalid registration body", null);
       }
-      const plural = SINGULAR[body.type];
+      const plural =
+        typeof body.type === "string" && Object.hasOwn(SINGULAR, body.type)
+          ? SINGULAR[body.type]
+          : undefined;
       if (!plural) {
         return sendError(reply, 400, "Unknown resource type", null);
       }

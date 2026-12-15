@@ -38,6 +38,29 @@ export type RegistryConfig = {
   persistedSubscriptionTtlSeconds: number;
   /** Heartbeat garbage collection interval in seconds (default 12 per IS-04 spec) */
   heartbeatGcIntervalSeconds: number;
+  /**
+   * Maximum number of Query API subscriptions held by the registry (all instances).
+   * Further `POST /subscriptions` requests are refused with 503. Default 1000.
+   */
+  maxSubscriptions?: number;
+  /**
+   * How long a non-persistent subscription may exist without any WebSocket client ever
+   * connecting before it is discarded cluster-wide. Default 60 seconds.
+   */
+  subscriptionIdleTtlSeconds?: number;
+  /**
+   * When true, mutating Registration API requests carrying an `Origin` header (i.e. made by a
+   * browser on behalf of a web page) are refused with 403 unless the origin is the registry itself
+   * or is listed in `registrationAllowedOrigins`. Requests without `Origin` (Nodes) are always
+   * allowed. Default false: all origins may write, as the AMWA nmos-testing suite requires
+   * (it sends `Origin: null`).
+   */
+  registrationBlockCrossOriginWrites?: boolean;
+  /**
+   * Origins (e.g. `https://controller.example.com`, or `*`) still allowed to write when
+   * `registrationBlockCrossOriginWrites` is enabled. Default: none.
+   */
+  registrationAllowedOrigins?: string[];
 };
 
 /**
@@ -125,6 +148,22 @@ export function loadConfig(): RegistryConfig {
     envOptional("HEARTBEAT_GC_INTERVAL_SECONDS", "12"),
   );
 
+  const maxSubscriptions = Number(envOptional("MAX_SUBSCRIPTIONS", "1000"));
+  const subscriptionIdleTtlSeconds = Number(
+    envOptional("SUBSCRIPTION_IDLE_TTL_SECONDS", "60"),
+  );
+  const registrationBlockCrossOriginWrites =
+    envOptional("REGISTRATION_BLOCK_CROSS_ORIGIN_WRITES", "false")
+      .trim()
+      .toLowerCase() === "true";
+  const registrationAllowedOrigins = envOptional(
+    "REGISTRATION_ALLOWED_ORIGINS",
+    "",
+  )
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
   const config = {
     host,
     port,
@@ -137,6 +176,10 @@ export function loadConfig(): RegistryConfig {
     changeLogTtlSeconds,
     persistedSubscriptionTtlSeconds,
     heartbeatGcIntervalSeconds,
+    maxSubscriptions,
+    subscriptionIdleTtlSeconds,
+    registrationBlockCrossOriginWrites,
+    registrationAllowedOrigins,
   };
   logger.info("Configuration loaded", {
     host,
@@ -155,6 +198,10 @@ export function loadConfig(): RegistryConfig {
     changeLogTtlSeconds,
     persistedSubscriptionTtlSeconds,
     heartbeatGcIntervalSeconds,
+    maxSubscriptions,
+    subscriptionIdleTtlSeconds,
+    registrationBlockCrossOriginWrites,
+    registrationAllowedOrigins,
   });
   return config;
 }
