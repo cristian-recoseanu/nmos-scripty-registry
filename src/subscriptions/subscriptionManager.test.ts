@@ -414,4 +414,55 @@ describe("SubscriptionManager", () => {
     spy.mockRestore();
     expect(save.mock.calls.length).toBe(afterAttach + 1);
   });
+
+  it("applies a like() query to the snapshot and to live events", async () => {
+    const store = new InMemoryRegistryStore();
+    const add = async (label: string) => {
+      const id = cassandra.types.Uuid.random();
+      const json = JSON.stringify({ id: id.toString(), label });
+      await store.upsertResource("nodes", id, "v1.3", json);
+      return { id, json };
+    };
+    await add("Studio Camera 1");
+    await add("Microphone");
+
+    const mgr = new SubscriptionManager(testConfig(), store);
+    const sub = await mgr.createSubscription({
+      max_update_rate_ms: 0,
+      persist: false,
+      secure: false,
+      authorization: false,
+      resource_path: "/nodes",
+      params: { "query.rql": "like(label,*CAM*)" },
+      queryApiPathVersion: "v1.3",
+    });
+    const sent: string[] = [];
+    await mgr.attachSocket(sub.id, mockWs(sent));
+    const labelsOf = (raw: string) =>
+      (
+        JSON.parse(raw) as {
+          grain: { data: { post?: { label: string } }[] };
+        }
+      ).grain.data.map((d) => d.post?.label);
+    expect(labelsOf(sent[0]!)).toEqual(["Studio Camera 1"]);
+
+    const event = (label: string, id: cassandra.types.Uuid, json: string) =>
+      mgr.dispatchEvent({
+        hour_bucket: utcHourBucket(),
+        event_id: cassandra.types.TimeUuid.now(),
+        resource_type: "nodes",
+        resource_id: id,
+        action: "create",
+        pre_json: null,
+        post_json: json,
+        resource_api_version: "v1.3",
+      });
+    const a = await add("Spare camera");
+    const b = await add("Speaker");
+    event("Spare camera", a.id, a.json);
+    event("Speaker", b.id, b.json);
+    await vi.runAllTimersAsync();
+    expect(sent).toHaveLength(2);
+    expect(labelsOf(sent[1]!)).toEqual(["Spare camera"]);
+  });
 });

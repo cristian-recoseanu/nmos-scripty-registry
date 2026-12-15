@@ -64,15 +64,31 @@ flowchart LR
 
 All query features from [IS-04 APIs - Query Parameters](https://specs.amwa.tv/is-04/) are supported on collection endpoints:
 
-| Feature       | Parameters                                                               | Notes                                                                                                                                                                        |
-| ------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Pagination    | `paging.since`, `paging.until`, `paging.limit`, `paging.order`           | Default limit 50; `X-Paging-*` and `Link` headers.                                                                                                                           |
-| Downgrade     | `query.downgrade`                                                        | Minor versions within the path's major version only. Also supported in WebSocket subscriptions.                                                                              |
-| Basic queries | `?attr=value`                                                            | Dotted paths into objects and arrays (`services.type`, `tags.studio`). Duplicate parameters return `400`.                                                                    |
-| RQL           | `query.rql`                                                              | `and`, `or`, `not`, `eq`, `ne`, `gt`, `ge`, `lt`, `le`, `in`, `out`. Other operators return `501`, malformed or over-complex queries `400`. Also supported in subscriptions. |
-| Ancestry      | `query.ancestry_id`, `query.ancestry_type`, `query.ancestry_generations` | Sources and Flows (v1.1+). Max 32 generations (`400` above); `X-Ancestry-Generations` header. Not supported in subscriptions (`501`).                                        |
+| Feature       | Parameters                                                               | Notes                                                                                                                                                                                                               |
+| ------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pagination    | `paging.since`, `paging.until`, `paging.limit`, `paging.order`           | Default limit 50; `X-Paging-*` and `Link` headers.                                                                                                                                                                  |
+| Downgrade     | `query.downgrade`                                                        | Minor versions within the path's major version only. Also supported in WebSocket subscriptions.                                                                                                                     |
+| Basic queries | `?attr=value`                                                            | Dotted paths into objects and arrays (`services.type`, `tags.studio`). Duplicate parameters return `400`.                                                                                                           |
+| RQL           | `query.rql`                                                              | `and`, `or`, `not`, `eq`, `ne`, `gt`, `ge`, `lt`, `le`, `in`, `out`, plus the extension `like` (see below). Other operators return `501`, malformed or over-complex queries `400`. Also supported in subscriptions. |
+| Ancestry      | `query.ancestry_id`, `query.ancestry_type`, `query.ancestry_generations` | Sources and Flows (v1.1+). Max 32 generations (`400` above); `X-Ancestry-Generations` header. Not supported in subscriptions (`501`).                                                                               |
 
 Filters are applied before paging.
+
+### Finding text within a value: `like`
+
+`eq` and basic queries match a whole value exactly. To find a string _within_ a value, use the RQL extension `like(attribute,pattern)` (the IS-04 spec lets implementations add operators beyond its suggested set). It ignores case, and the whole value must match the pattern:
+
+| Pattern             | Matches                                                             |
+| ------------------- | ------------------------------------------------------------------- |
+| `like(label,*cam*)` | any label containing "cam" (Studio Camera, camera, SCAM)            |
+| `like(label,cam*)`  | labels starting with "cam"                                          |
+| `like(label,*-01)`  | labels ending in "-01"                                              |
+| `like(label,cam-?)` | "cam-" followed by exactly one character                            |
+| `like(label,cam)`   | only the label "cam" (in any case): no wildcard means no "contains" |
+
+`*` matches any run of characters (including none) and `?` exactly one. To match a literal `*`, `?` or `\`, put a backslash before it (`\*`; in a URL `%5C*`). Like the other operators it reaches into objects and arrays (`like(services.type,*tally*)`), matches numbers and booleans by their text, never matches objects or missing values, and combines freely: `and(like(label,*cam*),not(like(hostname,*test*)))`. It works in WebSocket subscriptions too. Matching is linear in the pattern and value lengths, so a pattern full of `*` cannot make the server stall.
+
+In a browser, collection pages have a **Search label** box: type `cam` and press Enter. It writes `like(label,*cam*)` for you (escaping anything special you typed), shows it in the "Query &amp; paging" panel, keeps your other filters and page size, and fills the box again when you come back to the page.
 
 ### Testing
 
