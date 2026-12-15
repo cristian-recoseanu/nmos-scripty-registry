@@ -86,6 +86,14 @@ export type RegistryConfig = {
   /** Open WebSocket connections allowed in total. Default 5000. */
   wsMaxConnections?: number;
   /**
+   * Requests allowed per client address per minute (fixed window); more get 429. 0 disables, which
+   * is the default: behind a proxy without TRUST_PROXY every client shares one address, so a
+   * limit chosen blindly could throttle a busy registry.
+   */
+  rateLimitPerMinute?: number;
+  /** Seconds to wait for a graceful shutdown before exiting anyway. Default 10. */
+  shutdownTimeoutSeconds?: number;
+  /**
    * Validate registered resources against the AMWA IS-04 JSON schemas for the API version they are
    * registered under (400 on failure). Default true; set false to accept non-conformant Nodes.
    * API versions without vendored schemas are never validated.
@@ -211,6 +219,69 @@ export function validateScyllaSettings(s: {
 }
 
 /**
+ * Checks a fully built configuration and throws one error listing *every* problem, so an operator
+ * fixes them in one go instead of one restart per mistake.
+ */
+export function validateConfig(c: RegistryConfig): void {
+  const errors: string[] = [];
+  const int = (
+    name: string,
+    v: number,
+    min: number,
+    max = Number.MAX_SAFE_INTEGER,
+  ) => {
+    if (!Number.isInteger(v) || v < min || v > max) {
+      errors.push(
+        `${name} must be an integer between ${min} and ${max} (got ${String(v)})`,
+      );
+    }
+  };
+  int("PORT", c.port, 0, 65535);
+  int("CHANGE_POLL_MS", c.changePollMs, 10);
+  int("CHANGE_LOG_TTL_SECONDS", c.changeLogTtlSeconds, 60);
+  int(
+    "PERSISTED_SUBSCRIPTION_TTL_SECONDS",
+    c.persistedSubscriptionTtlSeconds,
+    60,
+  );
+  // The IS-04 conformance suite expects collection near the 12 s default; below 1 s is meaningless.
+  int("HEARTBEAT_GC_INTERVAL_SECONDS", c.heartbeatGcIntervalSeconds, 1);
+  int("MAX_SUBSCRIPTIONS", c.maxSubscriptions ?? 0, 0);
+  int("SUBSCRIPTION_IDLE_TTL_SECONDS", c.subscriptionIdleTtlSeconds ?? 60, 1);
+
+  if (c.supportedApiVersions.length === 0) {
+    errors.push("NMOS_API_VERSIONS must name at least one version, e.g. v1.3");
+  }
+  if (!UUID_RE.test(c.queryApiSourceId)) {
+    errors.push(
+      `QUERY_API_SOURCE_ID must be a UUID (got "${c.queryApiSourceId}")`,
+    );
+  }
+  if (c.scylla.contactPoints.length === 0) {
+    errors.push("SCYLLA_CONTACT_POINTS must name at least one host");
+  }
+  const url = (name: string, v: string, protocols: string[]) => {
+    try {
+      const u = new URL(v);
+      if (!protocols.includes(u.protocol)) throw new Error("protocol");
+    } catch {
+      errors.push(
+        `${name} must be a ${protocols.join(" or ")} URL (got "${v}")`,
+      );
+    }
+  };
+  url("PUBLIC_HTTP_BASE", c.publicHttpBase, ["http:", "https:"]);
+  url("PUBLIC_WS_BASE", c.publicWsBase, ["ws:", "wss:"]);
+
+  if (errors.length > 0) {
+    throw new Error(`Invalid configuration:\n  - ${errors.join("\n  - ")}`);
+  }
+}
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/**
  * Loads the application configuration from environment variables.
  * Reads all required and optional settings, applies defaults, and validates the configuration.
  * Returns a fully populated RegistryConfig object.
@@ -289,6 +360,8 @@ export function loadConfig(): RegistryConfig {
   const wsSnapshotChunkSize = envNonNegInt("WS_SNAPSHOT_CHUNK_SIZE", 2000);
   const wsMaxPendingEvents = envNonNegInt("WS_MAX_PENDING_EVENTS", 10_000);
   const wsMaxConnections = envNonNegInt("WS_MAX_CONNECTIONS", 5000);
+  const rateLimitPerMinute = envNonNegInt("RATE_LIMIT_PER_MINUTE", 0);
+  const shutdownTimeoutSeconds = envNonNegInt("SHUTDOWN_TIMEOUT_SECONDS", 10);
   const readModelReconcileSeconds = Number(
     envOptional("READ_MODEL_RECONCILE_SECONDS", "60"),
   );
@@ -347,10 +420,13 @@ export function loadConfig(): RegistryConfig {
     wsSnapshotChunkSize,
     wsMaxPendingEvents,
     wsMaxConnections,
+    rateLimitPerMinute,
+    shutdownTimeoutSeconds,
     validateRegistrations,
     registrationBlockCrossOriginWrites,
     registrationAllowedOrigins,
   };
+  validateConfig(config);
   logger.info("Configuration loaded", {
     host,
     port,
@@ -378,6 +454,8 @@ export function loadConfig(): RegistryConfig {
     wsSnapshotChunkSize,
     wsMaxPendingEvents,
     wsMaxConnections,
+    rateLimitPerMinute,
+    shutdownTimeoutSeconds,
     validateRegistrations,
     registrationBlockCrossOriginWrites,
     registrationAllowedOrigins,

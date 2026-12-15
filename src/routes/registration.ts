@@ -129,7 +129,13 @@ export const registrationRoutes: FastifyPluginAsync<{
   app.post("/resource", async (req, reply) => {
     return mutationLock.runExclusive(async () => {
       const body = req.body as RegBody | undefined;
-      logger.info("Resource registration attempt", { body });
+      // The body is whatever a client sent, and can be large; log only what identifies the request
+      // at info level, and the full body only when debugging.
+      logger.info("Resource registration attempt", {
+        type: body?.type,
+        id: (body?.data as { id?: unknown } | undefined)?.id,
+      });
+      logger.debug("Resource registration body", { body });
       if (!body?.type || !body.data || typeof body.data !== "object") {
         return sendError(reply, 400, "Invalid registration body", null);
       }

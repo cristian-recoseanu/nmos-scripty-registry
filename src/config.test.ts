@@ -9,6 +9,7 @@ import {
   normalizeApiPathVersion,
   parseSupportedApiVersions,
   parseTrustProxy,
+  validateConfig,
   validateScyllaSettings,
 } from "./config.js";
 
@@ -129,5 +130,70 @@ describe("WebSocket settings", () => {
       if (bad === "") expect(() => loadConfig()).not.toThrow();
       else expect(() => loadConfig(), bad).toThrow(/WS_MAX_CONNECTIONS/);
     }
+  });
+});
+
+describe("validateConfig", () => {
+  const good = () => {
+    vi.stubEnv("PORT", "8080");
+    return loadConfig();
+  };
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("accepts the defaults", () => {
+    expect(() => validateConfig(good())).not.toThrow();
+  });
+
+  it("reports every problem at once, naming each setting", () => {
+    const c = good();
+    const bad = {
+      ...c,
+      port: 70000,
+      changePollMs: 1,
+      changeLogTtlSeconds: Number.NaN,
+      heartbeatGcIntervalSeconds: 0,
+      queryApiSourceId: "not-a-uuid",
+      publicHttpBase: "ftp://x",
+      publicWsBase: "http://x",
+      supportedApiVersions: [],
+    };
+    let message = "";
+    try {
+      validateConfig(bad);
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    for (const name of [
+      "PORT",
+      "CHANGE_POLL_MS",
+      "CHANGE_LOG_TTL_SECONDS",
+      "HEARTBEAT_GC_INTERVAL_SECONDS",
+      "QUERY_API_SOURCE_ID",
+      "PUBLIC_HTTP_BASE",
+      "PUBLIC_WS_BASE",
+      "NMOS_API_VERSIONS",
+    ]) {
+      expect(message, name).toContain(name);
+    }
+  });
+
+  it("is applied when loading from the environment", () => {
+    vi.stubEnv("CHANGE_LOG_TTL_SECONDS", "soon");
+    expect(() => loadConfig()).toThrow(/CHANGE_LOG_TTL_SECONDS/);
+    vi.unstubAllEnvs();
+    vi.stubEnv("PUBLIC_HTTP_BASE", "not a url");
+    expect(() => loadConfig()).toThrow(/PUBLIC_HTTP_BASE/);
+  });
+
+  it("reads the new settings", () => {
+    vi.stubEnv("RATE_LIMIT_PER_MINUTE", "600");
+    vi.stubEnv("SHUTDOWN_TIMEOUT_SECONDS", "3");
+    const c = loadConfig();
+    expect(c.rateLimitPerMinute).toBe(600);
+    expect(c.shutdownTimeoutSeconds).toBe(3);
+    vi.unstubAllEnvs();
+    const d = loadConfig();
+    expect(d.rateLimitPerMinute).toBe(0);
+    expect(d.shutdownTimeoutSeconds).toBe(10);
   });
 });

@@ -6,6 +6,15 @@ services:
     depends_on:
       scylla:
         condition: service_healthy
+    # Hardening: nothing here needs to write to disk or gain privileges.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
     environment:
       HOST: 0.0.0.0
       PORT: 8080
@@ -17,6 +26,7 @@ services:
       # Must be reachable from clients outside Docker.
       # Set EXTERNAL_HOST when running `docker compose`, e.g. EXTERNAL_HOST=192.168.1.10
       PUBLIC_WS_BASE: ws://${EXTERNAL_HOST:-127.0.0.1}:8080
+    restart: unless-stopped
     ports:
       - "8080:8080"
 
@@ -27,6 +37,15 @@ services:
     depends_on:
       scylla:
         condition: service_healthy
+    # Hardening: nothing here needs to write to disk or gain privileges.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
     environment:
       HOST: 0.0.0.0
       PORT: 8080
@@ -37,6 +56,7 @@ services:
       HEARTBEAT_GC_INTERVAL_SECONDS: ${HEARTBEAT_GC_INTERVAL_SECONDS:-12}
       # Externally this service is published on 8081 (to container :8080).
       PUBLIC_WS_BASE: ws://${EXTERNAL_HOST:-127.0.0.1}:8081
+    restart: unless-stopped
     ports:
       - "8081:8080"
 
