@@ -124,9 +124,14 @@ describe("ChangePoller", () => {
   });
 
   describe("events delayed beyond the look-back", () => {
-    /** An event whose id says it happened `agoMs` ago. */
-    function eventAgo(agoMs: number, id: cassandra.types.Uuid) {
-      const at = new Date(Date.now() - agoMs);
+    // Everything here happens at a fixed instant in the middle of an hour, and the poller's clock
+    // is told so. Using the real time made these tests depend on when they ran: within a minute of
+    // an hour boundary, "a minute ago" falls in the previous hour's bucket, which has its own cursor.
+    const T = Date.UTC(2026, 0, 1, 10, 30, 0);
+
+    /** A create event whose id carries time `ms`. */
+    function eventAt(ms: number, id: cassandra.types.Uuid) {
+      const at = new Date(ms);
       return {
         hour_bucket: utcHourBucket(at),
         event_id: cassandra.types.TimeUuid.fromDate(at),
@@ -139,63 +144,84 @@ describe("ChangePoller", () => {
       };
     }
 
-    it("are delivered by the occasional wide pass, once, and not by the fast polls", async () => {
+    function setup(slowPassEveryMs: number, slowLookbackMs: number) {
       const store = new InMemoryRegistryStore();
       const seen: string[] = [];
-      let clock = 1_000_000;
+      const clock = { now: T };
       const poller = new ChangePoller(
         store,
         { dispatchEvent: (ev) => void seen.push(ev.resource_id.toString()) },
         60_000,
         2000,
-        { slowPassEveryMs: 30_000, slowLookbackMs: 120_000, now: () => clock },
+        { slowPassEveryMs, slowLookbackMs, now: () => clock.now },
       );
+      return { store, seen, clock, poller };
+    }
+
+    it("are delivered by the occasional wide pass, once, and not by the fast polls", async () => {
+      const { store, seen, clock, poller } = setup(30_000, 120_000);
       const a = cassandra.types.Uuid.random();
       const late = cassandra.types.Uuid.random();
-      await store.upsertResource("nodes", a, "v1.3", "{}");
+      store.insertChangeForTest(eventAt(T, a));
       await poller.poll();
       expect(seen).toEqual([a.toString()]);
 
       // Becomes visible 10 s after its id was taken, i.e. well behind the 2 s look-back.
-      store.insertChangeForTest(eventAgo(10_000, late));
-      clock += 5_000;
+      store.insertChangeForTest(eventAt(T - 10_000, late));
+      clock.now += 5_000;
       await poller.poll();
       expect(seen).toEqual([a.toString()]);
 
-      clock += 30_000;
+      clock.now += 30_000;
       await poller.poll();
       expect(seen).toEqual([a.toString(), late.toString()]);
 
       // later polls, fast or wide, do not deliver it again
       await poller.poll();
-      clock += 30_000;
+      clock.now += 30_000;
       await poller.poll();
       expect(seen).toEqual([a.toString(), late.toString()]);
     });
 
     it("are still missed once older than the wide window", async () => {
+      const { store, seen, clock, poller } = setup(1000, 20_000);
+      store.insertChangeForTest(eventAt(T, cassandra.types.Uuid.random()));
+      await poller.poll();
+      const ancient = cassandra.types.Uuid.random();
+      store.insertChangeForTest(eventAt(T - 60_000, ancient));
+      clock.now += 5000;
+      await poller.poll();
+      expect(seen).not.toContain(ancient.toString());
+    });
+
+    it("do not depend on the time of day: same result in the first seconds of an hour", async () => {
+      // 10:00:20 is 20 s after a boundary, so "10 s ago" is still this hour but "60 s ago" is not.
+      const edge = Date.UTC(2026, 0, 1, 10, 0, 20);
       const store = new InMemoryRegistryStore();
       const seen: string[] = [];
-      let clock = 0;
+      const clock = { now: edge };
       const poller = new ChangePoller(
         store,
         { dispatchEvent: (ev) => void seen.push(ev.resource_id.toString()) },
         60_000,
         2000,
-        { slowPassEveryMs: 1000, slowLookbackMs: 20_000, now: () => clock },
+        {
+          slowPassEveryMs: 30_000,
+          slowLookbackMs: 120_000,
+          now: () => clock.now,
+        },
       );
-      await store.upsertResource(
-        "nodes",
-        cassandra.types.Uuid.random(),
-        "v1.3",
-        "{}",
-      );
+      const a = cassandra.types.Uuid.random();
+      const late = cassandra.types.Uuid.random();
+      store.insertChangeForTest(eventAt(edge, a));
       await poller.poll();
-      const ancient = cassandra.types.Uuid.random();
-      store.insertChangeForTest(eventAgo(60_000, ancient));
-      clock += 5000;
+      store.insertChangeForTest(eventAt(edge - 10_000, late));
+      clock.now += 5_000;
       await poller.poll();
-      expect(seen).not.toContain(ancient.toString());
+      expect(seen).toEqual([a.toString()]);
+      clock.now += 30_000;
+      await poller.poll();
+      expect(seen).toEqual([a.toString(), late.toString()]);
     });
   });
 

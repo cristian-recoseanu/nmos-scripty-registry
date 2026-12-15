@@ -106,5 +106,7 @@ describe("taiNow", () => {
     } finally {
       vi.useRealTimers();
     }
-  });
+    // 1.1 million calls take 3-6 s depending on the machine, right at the 5 s default: give it room
+    // rather than lower the count, which is what makes the test meaningful.
+  }, 60_000);
 });
