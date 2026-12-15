@@ -41,6 +41,8 @@ export class ChangePoller {
   private readonly intervalMs: number;
   private timer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
+  /** The poll in progress, so `stop()` can wait for it. */
+  private current: Promise<void> | null = null;
   private readonly lastIdPerBucket = new Map<
     string,
     cassandra.types.TimeUuid | undefined
@@ -96,9 +98,11 @@ export class ChangePoller {
   /**
    * Stops the change poller.
    */
-  stop() {
+  async stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    // Wait for a poll that is mid-query: the database connection is closed straight after.
+    await this.current;
     logger.info("Stopped change poller");
   }
 
@@ -163,29 +167,34 @@ export class ChangePoller {
   /**
    * Performs a single poll of all relevant hour buckets.
    */
-  async poll() {
+  poll(): Promise<void> {
     // Never overlap polls: concurrent runs would read the same cursor and dispatch the same
     // events twice. A tick that finds a poll still running is skipped.
-    if (this.polling) return;
+    if (this.polling) return Promise.resolve();
     this.polling = true;
-    try {
-      const buckets = this.bucketsToScan();
-      for (const stale of this.lastIdPerBucket.keys()) {
-        if (!buckets.includes(stale)) {
-          this.lastIdPerBucket.delete(stale);
-          this.dispatched.delete(stale);
-          this.floorPerBucket.delete(stale);
+    const run = (async () => {
+      try {
+        const buckets = this.bucketsToScan();
+        for (const stale of this.lastIdPerBucket.keys()) {
+          if (!buckets.includes(stale)) {
+            this.lastIdPerBucket.delete(stale);
+            this.dispatched.delete(stale);
+            this.floorPerBucket.delete(stale);
+          }
         }
-      }
-      for (const b of buckets) {
-        try {
-          await this.pollBucket(b);
-        } catch (err) {
-          logger.error("Change poll failed", { bucket: b, error: err });
+        for (const b of buckets) {
+          try {
+            await this.pollBucket(b);
+          } catch (err) {
+            logger.error("Change poll failed", { bucket: b, error: err });
+          }
         }
+      } finally {
+        this.polling = false;
+        this.current = null;
       }
-    } finally {
-      this.polling = false;
-    }
+    })();
+    this.current = run;
+    return run;
   }
 }

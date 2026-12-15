@@ -17,6 +17,7 @@ import { ChangePoller } from "./subscriptions/changePoller.js";
 import { SubscriptionManager } from "./subscriptions/subscriptionManager.js";
 import { PersistedSubscriptionSyncPoller } from "./subscriptions/persistedSubscriptionSyncPoller.js";
 import logger from "./logger.js";
+import { runShutdown } from "./shutdown.js";
 
 /**
  * Main application entry point.
@@ -70,19 +71,60 @@ async function main() {
 
   const app = await createApp({ config, store, subs });
 
-  const shutdown = async () => {
-    logger.info("Shutting down server");
-    persistedSyncPoller.stop();
-    poller.stop();
-    cleanupService.stop();
-    store.stop();
-    await app.close();
-    await scylla.shutdown();
-    logger.info("Server shutdown complete");
-    process.exit(0);
+  let shuttingDown = false;
+  const shutdown = async (reason: string, exitCode = 0) => {
+    if (shuttingDown) {
+      // A second signal means "now".
+      logger.error("Second shutdown request; exiting immediately", { reason });
+      process.exit(1);
+    }
+    shuttingDown = true;
+    logger.info("Shutting down server", { reason });
+    const clean = await runShutdown(
+      [
+        // Stop producing work first...
+        {
+          name: "persisted subscription sync",
+          run: () => persistedSyncPoller.stop(),
+        },
+        { name: "change poller", run: () => poller.stop() },
+        { name: "heartbeat cleanup", run: () => cleanupService.stop() },
+        { name: "read model reconcile", run: () => store.stop() },
+        { name: "subscription timers", run: () => subs.shutdown() },
+        // ...then tell WebSocket clients to reconnect elsewhere, rather than just dropping them...
+        {
+          name: "websocket clients",
+          run: () => {
+            for (const client of app.websocketServer.clients) {
+              client.close(1001, "server shutting down");
+            }
+          },
+        },
+        // ...stop accepting requests and let in-flight ones finish...
+        { name: "http server", run: () => app.close() },
+        // ...and only then drop the database connection they were using.
+        { name: "scylla", run: () => scylla.shutdown() },
+      ],
+      (config.shutdownTimeoutSeconds ?? 10) * 1000,
+    );
+    logger.info("Server shutdown complete", { clean });
+    process.exit(clean ? exitCode : 1);
   };
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  // A crash must still release the database and tell clients, then exit non-zero so a supervisor
+  // restarts the process.
+  process.on("uncaughtException", (err) => {
+    logger.error("Uncaught exception", {
+      error: String(err),
+      stack: err.stack,
+    });
+    void shutdown("uncaughtException", 1);
+  });
+  process.on("unhandledRejection", (reason) => {
+    logger.error("Unhandled promise rejection", { reason: String(reason) });
+    void shutdown("unhandledRejection", 1);
+  });
 
   await app.listen({ host: config.host, port: config.port });
   logger.info(`Server listening on ${config.host}:${config.port}`);

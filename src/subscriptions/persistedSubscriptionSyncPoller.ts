@@ -17,6 +17,8 @@ export class PersistedSubscriptionSyncPoller {
   private readonly intervalMs: number;
   private timer: ReturnType<typeof setInterval> | null = null;
   private inFlight = false;
+  /** The run in progress, so `stop()` can wait for it. */
+  private current: Promise<void> | null = null;
 
   /**
    * Creates a new persisted subscription sync poller.
@@ -40,24 +42,36 @@ export class PersistedSubscriptionSyncPoller {
   /**
    * Stops the sync poller.
    */
-  stop() {
+  async stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    // Let a run that is mid-query finish: the database connection is closed straight after.
+    await this.current;
     logger.info("Stopped persisted subscription sync poller");
   }
 
   /**
    * Performs a single synchronization of persisted subscriptions.
    */
-  async syncOnce(): Promise<void> {
-    if (this.inFlight) return;
+  syncOnce(): Promise<void> {
+    if (this.inFlight) return Promise.resolve();
     this.inFlight = true;
-    try {
-      await this.mgr.refreshPersistedTtls();
-      await this.mgr.syncPersistedFromStore();
-      logger.debug("Persisted subscription sync completed");
-    } finally {
-      this.inFlight = false;
-    }
+    const run = (async () => {
+      try {
+        await this.mgr.refreshPersistedTtls();
+        await this.mgr.syncPersistedFromStore();
+        logger.debug("Persisted subscription sync completed");
+      } catch (err) {
+        // A failed pass is retried on the next tick; it must not become an unhandled rejection.
+        logger.warn("Persisted subscription sync failed", {
+          error: String(err),
+        });
+      } finally {
+        this.inFlight = false;
+        this.current = null;
+      }
+    })();
+    this.current = run;
+    return run;
   }
 }

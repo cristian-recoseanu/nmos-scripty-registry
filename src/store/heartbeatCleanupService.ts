@@ -27,6 +27,8 @@ export class HeartbeatCleanupService {
   private readonly pollMs = 500;
   private timeoutId: ReturnType<typeof setTimeout> | null = null;
   private isRunning = false;
+  /** The cleanup run in progress, so `stop()` can wait for it. */
+  private current: Promise<void> | null = null;
 
   /**
    * Creates a new heartbeat cleanup service.
@@ -59,7 +61,7 @@ export class HeartbeatCleanupService {
   /**
    * Stop the heartbeat cleanup service.
    */
-  stop(): void {
+  async stop(): Promise<void> {
     if (!this.isRunning) {
       return;
     }
@@ -69,13 +71,23 @@ export class HeartbeatCleanupService {
       clearTimeout(this.timeoutId);
       this.timeoutId = null;
     }
+    // Wait for a run that is mid-query: the database connection is closed straight after.
+    await this.current;
     logger.info("Stopped heartbeat cleanup service");
   }
 
   /**
    * Perform a single cleanup run for stale nodes.
    */
-  async runCleanup(): Promise<void> {
+  runCleanup(): Promise<void> {
+    const run = this.cleanup().finally(() => {
+      if (this.current === run) this.current = null;
+    });
+    this.current = run;
+    return run;
+  }
+
+  private async cleanup(): Promise<void> {
     try {
       const cutoffTai = this.getCutoffTai();
       const staleNodes = await this.store.listStaleNodes(cutoffTai);

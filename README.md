@@ -74,6 +74,14 @@ All query features from [IS-04 APIs - Query Parameters](https://specs.amwa.tv/is
 
 Filters are applied before paging.
 
+### Running in production
+
+- **Container.** The image runs as the unprivileged `node` user and has a `HEALTHCHECK` on `GET /healthz`, which answers `{"status":"ok"}` while the HTTP server is up (it does not probe ScyllaDB). The sample compose files also run the registries with a read-only filesystem, all capabilities dropped and `no-new-privileges`.
+- **Configuration is checked at start-up.** Every invalid setting is reported in one error rather than one restart at a time.
+- **Shutdown.** On `SIGTERM`/`SIGINT` the registry stops its background loops (waiting for any query in flight), closes WebSocket clients with code 1001 so they reconnect, finishes in-flight HTTP requests, then closes the database connection. It exits 0 when that all succeeded, and 1 if a step failed or `SHUTDOWN_TIMEOUT_SECONDS` ran out. A second signal exits immediately.
+- **Logging.** Registration bodies are logged only at `LOG_LEVEL=debug`; at `info` only the resource type and id are.
+- **Reverse proxy.** Behind nginx or similar, set `TRUST_PROXY` and have the proxy _overwrite_ `X-Forwarded-For` (the sample uses `$remote_addr`) so clients cannot forge their address. There is no authentication on any API yet; keep the registry on a trusted network.
+
 ### WebSocket behaviour
 
 The registry pings every WebSocket each `WS_PING_INTERVAL_SECONDS` and drops clients that do not answer, so vanished clients do not hold subscriptions and memory forever. A client that stops reading is dropped once more than `WS_MAX_BUFFERED_BYTES` is queued for it (it receives no close frame, because the frame would queue behind the backlog). Behind a proxy, keep the proxy's read timeout above the ping interval.
@@ -200,6 +208,8 @@ Wait until Scylla accepts CQL on `9042`, then start the registry.
 | `WS_SNAPSHOT_CHUNK_SIZE`                 | `2000`                    | Resources per message in the initial snapshot (`0` = one message). Registries larger than this arrive as consecutive sync grains                                                                                         |
 | `WS_MAX_PENDING_EVENTS`                  | `10000`                   | Live events held for a client still receiving its snapshot before it is dropped                                                                                                                                          |
 | `WS_MAX_CONNECTIONS`                     | `5000`                    | Open WebSocket connections allowed in total; further ones are refused with close code 1013                                                                                                                               |
+| `RATE_LIMIT_PER_MINUTE`                  | `0` (off)                 | Requests allowed per client address per minute (fixed window); more get `429` with `Retry-After`. `/healthz` is exempt. Behind a proxy set `TRUST_PROXY` first, or every client shares one address                       |
+| `SHUTDOWN_TIMEOUT_SECONDS`               | `10`                      | How long a graceful shutdown may take before the process exits anyway                                                                                                                                                    |
 | `SUBSCRIPTION_SYNC_MS`                   | `2000`                    | How often each instance reconciles persisted subscriptions from the database (min 100). Subscriptions created on another instance are fetched on demand, so this only bounds how fast deletions converge                 |
 | `SUBSCRIPTION_IDLE_TTL_SECONDS`          | `60`                      | A non-persistent subscription that no WebSocket client connects to within this time is discarded on every instance                                                                                                       |
 | `VALIDATE_REGISTRATIONS`                 | `true`                    | Validate registered resources against the vendored AMWA IS-04 JSON schemas for the URL's API version (`400` with details on failure). Set `false` to accept non-conformant Nodes                                         |

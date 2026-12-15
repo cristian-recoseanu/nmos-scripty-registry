@@ -684,7 +684,12 @@ export class SubscriptionManager implements SubscriptionEventSink {
         remainingSockets: cur.sockets.size,
       });
       if (!cur.def.persist && cur.sockets.size === 0) {
-        void this.delete(defId);
+        this.delete(defId).catch((err: unknown) => {
+          logger.warn("Failed to delete subscription after last disconnect", {
+            defId,
+            error: String(err),
+          });
+        });
       }
     });
     await this.sendInitialState(s, ws);
@@ -702,6 +707,17 @@ export class SubscriptionManager implements SubscriptionEventSink {
     }
     logger.info("WebSocket attached successfully", { defId });
     return true;
+  }
+
+  /**
+   * Cancels pending flush timers so the process can exit. Sockets are closed by the server.
+   */
+  shutdown(): void {
+    for (const internal of this.subs.values()) {
+      if (internal.flushTimer) clearTimeout(internal.flushTimer);
+      internal.flushTimer = null;
+      internal.queued.length = 0;
+    }
   }
 
   /**

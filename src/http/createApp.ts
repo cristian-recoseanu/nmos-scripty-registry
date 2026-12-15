@@ -13,6 +13,7 @@ import { sendError } from "../errors.js";
 import { queryRoutes } from "../routes/query.js";
 import { registrationRoutes } from "../routes/registration.js";
 import { registerHtmlViews } from "../html/plugin.js";
+import { RateLimiter } from "./rateLimiter.js";
 import { WebSocketKeepAlive } from "./wsKeepAlive.js";
 import { ResourceValidator } from "../schemas/resourceValidator.js";
 import { xNmosBrowseRoutes } from "../routes/xNmosBrowse.js";
@@ -172,6 +173,28 @@ export async function createApp(opts: CreateAppOptions) {
         socket.close(1011, "internal error");
       });
   });
+
+  // Optional per-client request limit (off by default; see RATE_LIMIT_PER_MINUTE). `req.ip` is the
+  // socket address unless TRUST_PROXY says X-Forwarded-For can be believed.
+  if ((config.rateLimitPerMinute ?? 0) > 0) {
+    const limiter = new RateLimiter(config.rateLimitPerMinute!);
+    app.addHook("onRequest", async (req, reply) => {
+      if (req.url === "/healthz") return; // health checks must never be throttled
+      const decision = limiter.check(req.ip);
+      if (decision.allowed) return;
+      void reply.header("Retry-After", String(decision.retryAfterSeconds));
+      // Sent directly, not via sendError: a flood of rejected requests must not also flood the log.
+      return reply.code(429).send({
+        code: 429,
+        error: "Too many requests",
+        debug: "rate limit exceeded",
+      });
+    });
+  }
+
+  // Liveness for container and load-balancer health checks. Cheap by design: it says the HTTP
+  // server is answering, not that ScyllaDB is reachable.
+  app.get("/healthz", async (_req, reply) => reply.send({ status: "ok" }));
 
   app.setNotFoundHandler(async (_req, reply) => {
     return sendError(reply, 404, "Not found", null);
