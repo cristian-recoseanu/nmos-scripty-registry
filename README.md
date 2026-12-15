@@ -60,6 +60,20 @@ flowchart LR
 
 ---
 
+## Query API features
+
+All query features from [IS-04 APIs - Query Parameters](https://specs.amwa.tv/is-04/) are supported on collection endpoints:
+
+| Feature | Parameters | Notes |
+|---|---|---|
+| Pagination | `paging.since`, `paging.until`, `paging.limit`, `paging.order` | Default limit 50; `X-Paging-*` and `Link` headers. |
+| Downgrade | `query.downgrade` | Minor versions within the path's major version only. Also supported in WebSocket subscriptions. |
+| Basic queries | `?attr=value` | Dotted paths into objects and arrays (`services.type`, `tags.studio`). Duplicate parameters return `400`. |
+| RQL | `query.rql` | `and`, `or`, `not`, `eq`, `ne`, `gt`, `ge`, `lt`, `le`, `in`, `out`. Other operators return `501`, malformed or over-complex queries `400`. Also supported in subscriptions. |
+| Ancestry | `query.ancestry_id`, `query.ancestry_type`, `query.ancestry_generations` | Sources and Flows (v1.1+). Max 32 generations (`400` above); `X-Ancestry-Generations` header. Not supported in subscriptions (`501`). |
+
+Filters are applied before paging.
+
 ## Build and run
 
 ### Prerequisites

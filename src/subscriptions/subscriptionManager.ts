@@ -14,7 +14,8 @@ import {
   parseQueryDowngrade,
   shouldIncludeStoredResource,
 } from "../query/downgrade.js";
-import { matchesFilters, parseResourceObject } from "../query/resourceQuery.js";
+import { parseResourceObject } from "../query/resourceQuery.js";
+import { buildMatcher, type ResourceMatcher } from "../query/matcher.js";
 import { projectResourceForQuery } from "../query/versionProjection.js";
 import type {
   ChangeEventRow,
@@ -56,7 +57,7 @@ const PATH_TO_PLURAL: Record<string, ResourcePlural> = {
 /**
  * Subscription parameters that should be skipped when matching filters.
  */
-const PARAMS_SKIP = new Set(["query.downgrade"]);
+const PARAMS_SKIP = new Set(["query.downgrade", "query.rql"]);
 
 /**
  * Internal subscription state with WebSocket connections and buffering.
@@ -149,6 +150,33 @@ export class SubscriptionManager implements SubscriptionEventSink {
     return o;
   }
 
+  private matcherCache = new WeakMap<
+    Record<string, unknown>,
+    ResourceMatcher | null
+  >();
+
+  /**
+   * Returns the (cached) predicate for a subscription's basic filters and RQL query,
+   * or null when the subscription does not filter.
+   */
+  private matcherFor(params: Record<string, unknown>): ResourceMatcher | null {
+    if (this.matcherCache.has(params)) return this.matcherCache.get(params)!;
+    const rql = params["query.rql"];
+    let m: ResourceMatcher | null;
+    try {
+      m = buildMatcher(
+        this.subscriptionMatchParams(params),
+        typeof rql === "string" ? rql : undefined,
+      );
+    } catch (err) {
+      // Validated at creation; a stored invalid query matches nothing.
+      logger.warn("Invalid stored subscription query", { err: String(err) });
+      m = () => false;
+    }
+    this.matcherCache.set(params, m);
+    return m;
+  }
+
   /**
    * Builds grain changes for the initial snapshot sent to new WebSocket clients.
    * Applies version projection and filtering based on subscription parameters.
@@ -169,15 +197,14 @@ export class SubscriptionManager implements SubscriptionEventSink {
         : undefined;
     const dg = parseQueryDowngrade(internal.def.queryApiPathVersion, downRaw);
     const downgrade = dg.ok ? dg.downgrade : null;
-    const filters = this.subscriptionMatchParams(internal.def.params);
+    const matcher = this.matcherFor(internal.def.params);
 
     const changes: GrainChange[] = [];
     for (const row of rows) {
       if (!shouldIncludeStoredResource(pathVp, row.api_version, downgrade))
         continue;
       const obj = parseResourceObject(row.json);
-      if (Object.keys(filters).length && !matchesFilters(obj, filters))
-        continue;
+      if (matcher && !matcher(obj)) continue;
       const projected = projectResourceForQuery(
         plural,
         obj,
@@ -574,12 +601,9 @@ export class SubscriptionManager implements SubscriptionEventSink {
 
       const preObj = ev.pre_json ? parseResourceObject(ev.pre_json) : null;
       const postObj = ev.post_json ? parseResourceObject(ev.post_json) : null;
-      const filters = this.subscriptionMatchParams(internal.def.params);
-      const hasFilters = Object.keys(filters).length > 0;
-      const preMatches =
-        preObj !== null && (!hasFilters || matchesFilters(preObj, filters));
-      const postMatches =
-        postObj !== null && (!hasFilters || matchesFilters(postObj, filters));
+      const matcher = this.matcherFor(internal.def.params);
+      const preMatches = preObj !== null && (!matcher || matcher(preObj));
+      const postMatches = postObj !== null && (!matcher || matcher(postObj));
       if (!preMatches && !postMatches) continue;
       const evToDispatch: ChangeEventRow =
         preMatches && !postMatches

@@ -17,14 +17,21 @@ import {
   applyPagingAndSort,
   assertSupportedQueryParams,
   extractAttributeFilters,
+  findDuplicateParams,
   generatePagingLinks,
-  matchesFilters,
   PagingError,
   parsePaging,
   parseResourceObject,
   type Paging,
   type ResourceRow,
 } from "../query/resourceQuery.js";
+import { applyAncestry, parseAncestry } from "../query/ancestry.js";
+import { buildMatcher } from "../query/matcher.js";
+import {
+  RqlSyntaxError,
+  RqlUnsupportedError,
+  rawQueryParam,
+} from "../query/rql.js";
 import { projectResourceForQuery } from "../query/versionProjection.js";
 import { taiNow } from "../tai.js";
 import type { RegistryPort, ResourcePlural } from "../store/registryPort.js";
@@ -118,15 +125,31 @@ export const queryRoutes: FastifyPluginAsync<{
     const base = `/${c}`;
     app.get(base, async (req, reply) => {
       const q = req.query as Record<string, string | undefined>;
+      const dups = findDuplicateParams(req.query as Record<string, unknown>);
+      if (dups.length) {
+        return sendError(
+          reply,
+          400,
+          "Duplicate query parameters are not supported",
+          dups.join(", "),
+        );
+      }
       const dg = resolveDowngrade(q, reply);
       if (!dg) return;
-      const { unsupported } = assertSupportedQueryParams(q);
-      if (unsupported.length) {
+      const ancestry = parseAncestry(q);
+      if (!ancestry.ok) {
+        return sendError(reply, ancestry.status, ancestry.error, null);
+      }
+      if (
+        ancestry.spec &&
+        ((c !== "sources" && c !== "flows") ||
+          (pathVerParsed.major === 1 && pathVerParsed.minor < 1))
+      ) {
         return sendError(
           reply,
           501,
           "Query feature not implemented",
-          unsupported.join(", "),
+          "query.ancestry_* is only supported for sources and flows from v1.1",
         );
       }
       let paging: Paging;
@@ -139,6 +162,18 @@ export const queryRoutes: FastifyPluginAsync<{
         throw err;
       }
       const filters = extractAttributeFilters(q);
+      let matcher: ReturnType<typeof buildMatcher>;
+      try {
+        matcher = buildMatcher(filters, rawQueryParam(req.url, "query.rql"));
+      } catch (err) {
+        if (err instanceof RqlUnsupportedError) {
+          return sendError(reply, 501, err.message, "query.rql");
+        }
+        if (err instanceof RqlSyntaxError) {
+          return sendError(reply, 400, err.message, "query.rql");
+        }
+        throw err;
+      }
       const snapshotUntil = taiNow();
       let rows = await toRows(c);
       rows = rows.filter((row) =>
@@ -148,10 +183,16 @@ export const queryRoutes: FastifyPluginAsync<{
           dg.downgrade,
         ),
       );
-      if (Object.keys(filters).length) {
-        rows = rows.filter((row) =>
-          matchesFilters(parseResourceObject(row.json), filters),
+      if (ancestry.spec) {
+        rows = applyAncestry(rows, ancestry.spec);
+        void reply.header(
+          "X-Ancestry-Generations",
+          String(ancestry.spec.generations),
         );
+      }
+      if (matcher) {
+        const match = matcher;
+        rows = rows.filter((row) => match(parseResourceObject(row.json)));
       }
       logger.debug("Query before pagination", {
         filters,
@@ -207,6 +248,15 @@ export const queryRoutes: FastifyPluginAsync<{
 
     app.get(`${base}/:id`, async (req, reply) => {
       const q = req.query as Record<string, string | undefined>;
+      const dups = findDuplicateParams(req.query as Record<string, unknown>);
+      if (dups.length) {
+        return sendError(
+          reply,
+          400,
+          "Duplicate query parameters are not supported",
+          dups.join(", "),
+        );
+      }
       const dg = resolveDowngrade(q, reply);
       if (!dg) return;
       const { unsupported } = assertSupportedQueryParams(q);
@@ -216,6 +266,14 @@ export const queryRoutes: FastifyPluginAsync<{
           501,
           "Query feature not implemented",
           unsupported.join(", "),
+        );
+      }
+      if (q["query.rql"] !== undefined) {
+        return sendError(
+          reply,
+          501,
+          "Query feature not implemented",
+          "query.rql on a single resource",
         );
       }
       const { id } = req.params as { id: string };
@@ -262,6 +320,32 @@ export const queryRoutes: FastifyPluginAsync<{
     if (downgradeP !== undefined && downgradeP !== null) {
       const r = parseQueryDowngrade(apiPathVersion, String(downgradeP));
       if (!r.ok) return sendError(reply, 400, r.error, null);
+    }
+    if (
+      Object.keys(body.params ?? {}).some((k) =>
+        k.startsWith("query.ancestry_"),
+      )
+    ) {
+      return sendError(
+        reply,
+        501,
+        "Query feature not implemented",
+        "query.ancestry_* in subscriptions",
+      );
+    }
+    const rqlP = body.params?.["query.rql"];
+    if (rqlP !== undefined && rqlP !== null) {
+      try {
+        buildMatcher({}, String(rqlP));
+      } catch (err) {
+        if (err instanceof RqlUnsupportedError) {
+          return sendError(reply, 501, err.message, "query.rql");
+        }
+        if (err instanceof RqlSyntaxError) {
+          return sendError(reply, 400, err.message, "query.rql");
+        }
+        throw err;
+      }
     }
     const proto =
       req.headers["x-forwarded-proto"] ??

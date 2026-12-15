@@ -270,9 +270,9 @@ describe("createApp", () => {
   });
 
   /**
-   * Tests that unsupported RQL queries return 501 Not Implemented.
+   * Tests that unsupported RQL operators return 501 and malformed RQL returns 400.
    */
-  it("returns 501 for unsupported query.rql", async () => {
+  it("returns 501 for unsupported RQL operators and 400 for malformed RQL", async () => {
     const config = testConfig();
     const store = new InMemoryRegistryStore();
     const subs = new SubscriptionManager(config, store);
@@ -284,9 +284,14 @@ describe("createApp", () => {
     });
     const res = await app.inject({
       method: "GET",
-      url: "/x-nmos/query/v1.3/nodes?query.rql=eq(label,a)",
+      url: "/x-nmos/query/v1.3/nodes?query.rql=sort(label)",
     });
     expect(res.statusCode).toBe(501);
+    const bad = await app.inject({
+      method: "GET",
+      url: "/x-nmos/query/v1.3/nodes?query.rql=eq(label,",
+    });
+    expect(bad.statusCode).toBe(400);
     await app.close();
   });
 
