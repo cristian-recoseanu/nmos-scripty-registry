@@ -226,39 +226,35 @@ describe("HeartbeatCleanupService", () => {
     });
 
     /**
-     * Tests that nodes without health records are treated as stale and cleaned up.
+     * Garbage collection looks at health records only. A Node registered by an older version has
+     * none, so it is left alone until backfillNodeHealth gives it a baseline, after which it
+     * expires like any other silent Node.
      */
-    it("should clean up nodes that exist in resources but have no health record", async () => {
+    it("leaves a node without a health record alone until it is backfilled, then expires it", async () => {
       const nodeId = cassandra.types.Uuid.random();
-
-      // Register a node without creating a health record (simulating pre-existing data)
-      const nodeData = {
-        id: nodeId.toString(),
-        label: "Orphan Node",
-        description: "Node without health record",
-        version: "1.0.0",
-        href: "http://localhost:8080",
-        hosts: [],
-        services: [],
-      };
       await store.upsertResource(
         "nodes",
         nodeId,
         "v1.3",
-        JSON.stringify(nodeData),
+        JSON.stringify({ id: nodeId.toString(), label: "Legacy Node" }),
       );
 
-      // Advance fake time past the GC cutoff so the node's updated_tai is stale
       vi.useFakeTimers({ toFake: ["Date"] });
-      vi.advanceTimersByTime(config.heartbeatGcIntervalSeconds * 1000 + 1000);
+      try {
+        vi.advanceTimersByTime(config.heartbeatGcIntervalSeconds * 1000 + 1000);
+        await cleanupService.runCleanup();
+        expect(await store.getResource("nodes", nodeId)).not.toBeNull();
 
-      // Run cleanup - should detect orphaned node and clean it up
-      await cleanupService.runCleanup();
-      vi.useRealTimers();
+        expect(await backfillNodeHealth(store)).toBeGreaterThanOrEqual(1);
+        await cleanupService.runCleanup();
+        expect(await store.getResource("nodes", nodeId)).not.toBeNull(); // baseline is "now"
 
-      // Verify node is cleaned up
-      const node = await store.getResource("nodes", nodeId);
-      expect(node).toBeNull();
+        vi.advanceTimersByTime(config.heartbeatGcIntervalSeconds * 1000 + 1000);
+        await cleanupService.runCleanup();
+        expect(await store.getResource("nodes", nodeId)).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
