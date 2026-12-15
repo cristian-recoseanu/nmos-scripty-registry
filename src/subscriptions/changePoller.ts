@@ -150,7 +150,7 @@ export class ChangePoller {
    * Returns the hour buckets to scan (current and previous hour).
    */
   private bucketsToScan(): string[] {
-    const now = utcHourBucket();
+    const now = utcHourBucket(new Date(this.now()));
     const prev = shiftHourBucket(now, -1);
     return [prev, now];
   }
