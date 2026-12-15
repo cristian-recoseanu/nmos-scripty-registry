@@ -352,13 +352,25 @@ describe("HeartbeatCleanupService: B4 behaviour", () => {
     expect(await store.getResource("nodes", id)).not.toBeNull();
   });
 
-  it("ticks at half the GC interval (never faster than 1 s)", () => {
-    const tick = (s: number) =>
-      (new HeartbeatCleanupService(new InMemoryRegistryStore(), cfg(s)) as any)
-        .pollMs;
-    expect(tick(12)).toBe(6000);
-    expect(tick(1)).toBe(1000);
-    expect(tick(60)).toBe(30000);
+  it("collects a silent node within one second of the timeout", async () => {
+    // nmos-testing (test_27) sleeps timeout + 1 s and then expects the Node to be gone, so the
+    // tick must be fine-grained: a node that goes stale just after a tick is deleted at the next.
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2030-01-01T00:00:00.000Z"));
+      const store = new InMemoryRegistryStore();
+      const id = cassandra.types.Uuid.random();
+      await store.upsertResource("nodes", id, "v1.3", `{"id":"${id}"}`);
+      await store.upsertHealth(id, "{}"); // registration time = t0
+      const svc = new HeartbeatCleanupService(store, cfg(12));
+      svc.start();
+      await vi.advanceTimersByTimeAsync(13_000); // 12 s timeout + 1 s
+      expect(await store.getResource("nodes", id)).toBeNull();
+      svc.stop();
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
   });
 
   it("backfillNodeHealth gives registered nodes without a health record one, and leaves others alone", async () => {

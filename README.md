@@ -78,7 +78,7 @@ Filters are applied before paging.
 
 Each instance keeps an in-memory copy of every resource. Query API lists, WebSocket snapshots and cascade deletes are served from it, so they do not read ScyllaDB. It is loaded at start-up and kept current from the change log the instance already polls, so a write on one instance is visible on the others after about `CHANGE_POLL_MS`. Every refresh re-reads the one resource from the database, and a periodic reconcile (`READ_MODEL_RECONCILE_SECONDS`) repairs anything an event missed, so the database stays the source of truth. Expect roughly 1–3 KB of memory per resource.
 
-Registering a Node counts as its first heartbeat. Garbage collection reads only the `node_health` table, runs at half the heartbeat interval (with jitter, so instances do not fire together), and re-checks a Node's health immediately before deleting it. Nodes registered by an older version get a health record at start-up.
+Registering a Node counts as its first heartbeat. Garbage collection reads only the `node_health` table, runs twice a second (a silent Node is collected within about half a second of its timeout, which the IS-04 conformance suite requires), and re-checks a Node's health immediately before deleting it. Nodes registered by an older version get a health record at start-up.
 
 ### Registration validation and version translation
 
