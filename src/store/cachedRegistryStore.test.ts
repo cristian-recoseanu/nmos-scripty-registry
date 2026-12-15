@@ -249,4 +249,22 @@ describe("CachedRegistryStore", () => {
       .sort();
     expect(deletes).toEqual(["devices", "nodes"]);
   });
+
+  it("does not leak index entries for deleted resources", async () => {
+    const { cache } = await setup();
+    const node = uuid();
+    const dev = uuid();
+    await cache.upsertResource("nodes", node, "v1.3", '{"label":"n"}');
+    await cache.upsertResource(
+      "devices",
+      dev,
+      "v1.3",
+      JSON.stringify({ label: "d", node_id: node.toString() }),
+    );
+    await cache.deleteResource("devices", dev);
+    await cache.deleteResource("nodes", node);
+    expect(
+      (cache as unknown as { children: Map<string, unknown> }).children.size,
+    ).toBe(0);
+  });
 });

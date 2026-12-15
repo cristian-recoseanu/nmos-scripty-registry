@@ -283,45 +283,22 @@ export class InMemoryRegistryStore implements RegistryPort {
   }
 
   /**
-   * Lists nodes with stale health records for garbage collection.
+   * Lists nodes whose last heartbeat is at or before the cutoff, plus health records that have no
+   * Node (orphans). Like the ScyllaDB store this looks at health records only: Registration gives
+   * every Node one, and a start-up backfill covers older Nodes.
    */
   async listStaleNodes(
     cutoffTai: string,
   ): Promise<Array<{ id: cassandra.types.Uuid; updated_tai: string }>> {
     const stale: Array<{ id: cassandra.types.Uuid; updated_tai: string }> = [];
-
-    // Get all nodes from resources table
-    const nodes = await this.listResources("nodes");
-    const nodeIds = new Set(nodes.map((n) => n.id.toString()));
-
-    // Check nodes that exist in resources
-    for (const node of nodes) {
-      const nodeIdStr = node.id.toString();
-      const healthRecord = this.health.get(nodeIdStr);
-
-      if (!healthRecord) {
-        // Node has no health record: use its registration time as the baseline.
-        // Only stale if it was registered before the cutoff.
-        if (compareTai(node.updated_tai, cutoffTai) <= 0) {
-          stale.push({ id: node.id, updated_tai: node.updated_tai });
-        }
-      } else if (compareTai(healthRecord.updated_tai, cutoffTai) <= 0) {
-        // Node has stale health record
-        stale.push({ id: node.id, updated_tai: healthRecord.updated_tai });
-      }
-    }
-
-    // Also check for orphaned health records (health without corresponding node resource)
-    for (const [nodeIdStr, health] of this.health) {
-      if (!nodeIds.has(nodeIdStr)) {
-        // Health record exists but node doesn't - treat as stale
+    for (const [idStr, health] of this.health) {
+      if (compareTai(health.updated_tai, cutoffTai) <= 0) {
         stale.push({
-          id: cassandra.types.Uuid.fromString(nodeIdStr),
+          id: cassandra.types.Uuid.fromString(idStr),
           updated_tai: health.updated_tai,
         });
       }
     }
-
     return stale;
   }
 
