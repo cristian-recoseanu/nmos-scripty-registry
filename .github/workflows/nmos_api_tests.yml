@@ -23,9 +23,16 @@ jobs:
       with:
         python-version: '3.12'
     
-    - name: Clone nmos-testing
+    # The suite is pinned so that a change upstream cannot turn this job red (or quietly weaken it)
+    # without a change here. To update: run the suite locally against the new commit, fix anything it
+    # reports, then change the SHA below in the same PR.
+    - name: Clone nmos-testing (pinned)
+      env:
+        NMOS_TESTING_REF: 9ea218c2004a8678e48a3034ef41e712984d7b83  # AMWA-TV/nmos-testing, 2026-12-11
       run: |
         git clone https://github.com/AMWA-TV/nmos-testing.git nmos-testing
+        git -C nmos-testing checkout --detach "$NMOS_TESTING_REF"
+        git -C nmos-testing log -1 --format='nmos-testing at %H (%cd)'
 
     - name: Install nmos-testing Requirements
       run: |

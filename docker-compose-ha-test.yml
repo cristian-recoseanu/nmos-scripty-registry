@@ -1,0 +1,62 @@
+# Two registries behind nginx on one ScyllaDB node: the smallest stack that exercises multi-instance
+# behaviour. Driven by ha-test/ha-test.mjs (npm run test:ha); not meant for production.
+#   registry-1 -> 127.0.0.1:18081, registry-2 -> 127.0.0.1:18082, nginx (load balancer) -> 127.0.0.1:18080
+x-registry: &registry
+  build:
+    context: .
+    dockerfile: Dockerfile
+  depends_on:
+    scylla:
+      condition: service_healthy
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  stop_grace_period: 15s
+  environment: &registry-env
+    HOST: 0.0.0.0
+    PORT: 8080
+    SCYLLA_CONTACT_POINTS: scylla
+    SCYLLA_LOCAL_DC: datacenter1
+    SCYLLA_KEYSPACE: nmos_registry
+    SCYLLA_REPLICATION_FACTOR: 1
+    CHANGE_POLL_MS: 100
+    PUBLIC_HTTP_BASE: http://127.0.0.1:18080
+    PUBLIC_WS_BASE: ws://127.0.0.1:18080
+    TRUST_PROXY: "true"
+
+services:
+  scylla:
+    image: scylladb/scylla:6.2
+    command: --smp 1 --memory 750M --overprovisioned 1 --api-address 0.0.0.0
+    healthcheck:
+      test: ["CMD-SHELL", "nodetool status >/dev/null 2>&1 && nodetool status | grep -q '^UN'"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+
+  registry-1:
+    <<: *registry
+    ports:
+      - "127.0.0.1:18081:8080"
+
+  registry-2:
+    <<: *registry
+    ports:
+      - "127.0.0.1:18082:8080"
+
+  nginx:
+    image: nginx:1.29-alpine
+    depends_on:
+      registry-1:
+        condition: service_healthy
+      registry-2:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18080:8080"
+    volumes:
+      - ./docker/nginx/registry-lb.conf:/etc/nginx/conf.d/default.conf:ro

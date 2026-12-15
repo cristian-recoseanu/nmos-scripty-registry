@@ -9,3 +9,5 @@ docker
 docker-compose*.yml
 README.md
 **/*.test.ts
+coverage
+ha-test

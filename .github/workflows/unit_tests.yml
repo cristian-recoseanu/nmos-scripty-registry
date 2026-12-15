@@ -32,3 +32,22 @@ jobs:
 
     - name: Unit Tests
       run: npm test
+
+    # Coverage is measured once, on the newest Node, and fails below the floor in vitest.config.ts.
+    - name: Coverage
+      if: matrix.node-version == '24.x'
+      run: |
+        npm run test:coverage | tee coverage.txt
+        {
+          echo '### Coverage (unit tests, no database)'
+          echo '```'
+          grep -E 'Statements|Branches|Functions|Lines' coverage.txt
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload coverage report
+      if: matrix.node-version == '24.x'
+      uses: actions/upload-artifact@v7
+      with:
+        name: coverage
+        path: coverage/lcov.info

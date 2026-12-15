@@ -74,6 +74,13 @@ All query features from [IS-04 APIs - Query Parameters](https://specs.amwa.tv/is
 
 Filters are applied before paging.
 
+### Testing
+
+- `npm test` runs the unit tests; the ScyllaDB integration and store-contract tests run too when `SCYLLA_TEST_HOST` points at a database (`docker compose -f docker-compose-scylla.yml up -d`).
+- `npm run test:coverage` adds a coverage report (`coverage/`) and fails below the floor set in `vitest.config.ts`. Without a database it reports about 88% of lines; with ScyllaDB available, about 92%.
+- `npm run test:ha` builds a stack of two registries behind nginx on one ScyllaDB, then checks that state and events cross instances and that clients keep working while one registry is stopped and after it returns (`docker-compose-ha-test.yml`, `ha-test/`). It needs Docker and takes a few minutes.
+- The GitHub "NMOS API Tests" workflow runs the AMWA nmos-testing IS-04-02 suite against a pinned commit, on v1.2 and v1.3; `nmos-testing-configuration/check-results.sh` fails it on any failure, warning or unexpected "Could Not Test".
+
 ### Running in production
 
 - **Container.** The image runs as the unprivileged `node` user and has a `HEALTHCHECK` on `GET /healthz`, which answers `{"status":"ok"}` while the HTTP server is up (it does not probe ScyllaDB). The sample compose files also run the registries with a read-only filesystem, all capabilities dropped and `no-new-privileges`.
